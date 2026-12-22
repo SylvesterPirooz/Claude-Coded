@@ -1,0 +1,8 @@
+.venv/
+.browser-profile/
+__pycache__/
+Exports/
+.encryption/
+.wgtts-cache/
+.wgtts-dev/
+Open-Pack-Screenshots/

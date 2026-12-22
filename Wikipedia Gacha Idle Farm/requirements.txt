@@ -1,0 +1,6 @@
+# WikiGacha TTS skinner + idle farm. Install into the project's venv:
+#   Linux:   python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
+#   Windows: py -m venv .venv  &&  .venv\Scripts\python.exe -m pip install -r requirements.txt
+pillow>=11.3        # card rendering; AVIF screenshots in the farm need Pillow's bundled libavif (11.3+)
+cryptography>=42    # decrypting .wgbak backups
+playwright>=1.45    # gacha_farm.py only; then run: python -m playwright install chromium
