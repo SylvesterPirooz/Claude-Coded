@@ -842,11 +842,38 @@ local function process(objs, action, color, quiet, reselect, sid)
   return r
 end
 
+-- Opening the Skinner's right-click menu makes the Skinner itself the whole selection. So a timer
+-- (onLoad) notes what each player has selected, and selectedOf falls back on it in that case only.
+-- (globals on purpose: a Lua script may have only 200 locals)
+wgSelBefore = {}      -- colour -> GUIDs
+
+function wgOnlySkinner(sel) return #sel == 1 and sel[1] == self end
+
+function wgNoteSelections()
+  for _, p in ipairs(Player.getPlayers()) do
+    pcall(function()
+      local sel = p.getSelectedObjects() or {}
+      if wgOnlySkinner(sel) then return end
+      local guids = {}
+      for _, o in ipairs(sel) do guids[#guids + 1] = o.getGUID() end
+      wgSelBefore[p.color] = guids
+    end)
+  end
+end
+
 local function selectedOf(color)
   if not playerOf(color) then return {} end
   local ok, sel = pcall(function() return Player[color].getSelectedObjects() end)
-  if ok and type(sel) == "table" then return sel end
-  return {}
+  if not ok or type(sel) ~= "table" then return {} end
+  if wgOnlySkinner(sel) and #(wgSelBefore[color] or {}) > 0 then
+    local before = {}
+    for _, g in ipairs(wgSelBefore[color]) do
+      local o = getObjectFromGUID(g)
+      if o then before[#before + 1] = o end
+    end
+    if #before > 0 then return before end
+  end
+  return sel
 end
 
 local function guidsToObjects(guids)
@@ -2750,6 +2777,7 @@ function onLoad(script_state)
   loadState(script_state)
   makeUI()
   Wait.time(refreshStatus, 2, -1)
+  Wait.time(wgNoteSelections, 0.25, -1)
 end
 
 -- The baked state (with the known MTG URL list kept up to date by persistKnownMtg), wrapped

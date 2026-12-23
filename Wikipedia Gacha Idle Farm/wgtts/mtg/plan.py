@@ -874,6 +874,34 @@ def _face_colors(card: dict, face: dict) -> tuple:
     return _colors_in(card.get("produced_mana")) or _colors_in(card.get("color_identity")), False
 
 
+# What an article is about (affinity.kind) decides which cards may get it: people and animals only
+# creatures, events only instants and sorceries, everything else any card.
+_THING, _LIVING, _HAPPENING, _UNKNOWN = range(4)
+_KINDS = {"": _THING, "person": _LIVING, "animal": _LIVING, "event": _HAPPENING}
+
+
+def _accepts(card: dict, face: dict) -> tuple:
+    """The kinds of article this face may get (of a whole card: its front). A land creature is a land."""
+    types = (face.get("type_line") or card.get("type_line") or "").split(" // ")[0].split(" — ")[0].split()
+    if "Land" in types:
+        return (_THING,)
+    if "Creature" in types:
+        return (_THING, _LIVING)
+    if "Instant" in types or "Sorcery" in types:
+        return (_THING, _HAPPENING)
+    return (_THING,)
+
+
+def _main_accepts(unit: dict) -> tuple:
+    c = unit["card"]
+    return _accepts(c, unit["face"] or (sfmod.faces(c)[0] if sfmod.is_two_image(c) else c))
+
+
+def _sub_accepts(unit: dict, idx: int) -> tuple:
+    fl = unit["card"].get("card_faces") or []
+    return _accepts(unit["card"], fl[idx] if idx < len(fl) else {})
+
+
 def _main_colors(unit: dict) -> tuple:
     c = unit["card"]
     if unit["face"] is not None:        # one side of a reversible card
@@ -898,43 +926,55 @@ def _sub_colors(unit: dict, idx: int) -> frozenset:
 class _ThemePool:
     """Like _Pool, but draws by Magic color.  A whole batch of draws is served step by step (every
     exact match first, then the wider ones, ...), so no card uses up an article whose color another
-    card of the batch could still match."""
-    STEPS = ("exact", "wider", "neutral", "other")
+    card of the batch could still match.  A card only gets the kinds of article it accepts (_accepts);
+    one whose tags aren't known (it could be any kind) only when nothing better is left."""
+    STEPS = ("exact", "wider", "neutral", "other", "unknown")
 
     def __init__(self, coll: list, rnd: random.Random, affinities):
         self.order = list(coll)
         rnd.shuffle(self.order)
         self.uses = [0] * len(self.order)
         self.levels: list = []          # per article {color: 2 exact | 1 wider}
-        self.queues: dict = {}          # (has art, step, color or "") -> [positions], next one last
+        self.kinds: list = []           # per article: its kind
+        self.queues: dict = {}          # (has art, step, color or "", kind) -> [positions], next one last
         for i, w in enumerate(self.order):
-            colors = getattr(affinities.get(w.id), "colors", None) or {}
+            a = affinities.get(w.id)
+            colors = getattr(a, "colors", None) or {}
+            kind = _UNKNOWN if a is None else _KINDS.get(getattr(a, "kind", ""), _THING)
+            self.kinds.append(kind)
             lv = {c: (2 if s.level >= 2 else 1) for c, s in colors.items() if c in _WUBRG and s.level >= 1}
             self.levels.append(lv)
             art = bool(w.art_path)
             for c, n in lv.items():
-                self.queues.setdefault((art, "exact" if n == 2 else "wider", c), []).append(i)
-            self.queues.setdefault((art, "other" if lv else "neutral", ""), []).append(i)
+                self.queues.setdefault((art, "exact" if n == 2 else "wider", c, kind), []).append(i)
+            self.queues.setdefault((art, "other" if lv else "neutral", "", kind), []).append(i)
         for q in self.queues.values():
             q.reverse()
 
     def _level(self, i: int, target: frozenset) -> int:
         return max((n for c, n in self.levels[i].items() if c in target), default=0)
 
-    def _unused(self, art: bool, step: str, target: frozenset) -> Optional[int]:
+    def _unused(self, art: bool, step: str, target: frozenset, kinds: tuple) -> Optional[int]:
         """A random unused article for this step.  "other" needs no color check: a card only gets
         there once every article of its own colors (with the same art-ness) is taken."""
+        if step == "unknown":
+            step, kinds = "neutral", (_UNKNOWN,)
         best = None
         for c in (sorted(target) if step in ("exact", "wider") else ("",)):
-            q = self.queues.get((art, step, c)) or []
-            while q and self.uses[q[-1]]:
-                q.pop()
-            if q and (best is None or q[-1] < best[-1]):
-                best = q
+            for kind in kinds:
+                q = self.queues.get((art, step, c, kind)) or []
+                while q and self.uses[q[-1]]:
+                    q.pop()
+                if q and (best is None or q[-1] < best[-1]):
+                    best = q
         return best.pop() if best else None
 
-    def _reuse(self, prefer_art: bool, target: frozenset, exclude: set) -> int:
-        cands = [i for i, w in enumerate(self.order) if w.id not in exclude] or range(len(self.order))
+    def _reuse(self, prefer_art: bool, target: frozenset, exclude: set, kinds: tuple) -> int:
+        every = range(len(self.order))
+        cands = [i for i in every if self.order[i].id not in exclude] or every
+        # sharing a name beats an article of the wrong kind
+        cands = ([i for i in cands if self.kinds[i] in kinds] or [i for i in every if self.kinds[i] in kinds]
+                 or [i for i in cands if self.kinds[i] == _UNKNOWN] or cands)
 
         def cost(i):
             lv = self._level(i, target)
@@ -943,22 +983,24 @@ class _ThemePool:
         return min(cands, key=cost)
 
     def draw(self, wants: list, prefer_art: bool) -> list:
-        """wants: [(colors, taken)] in priority order; `taken` is the set of article ids the Magic
-        card already uses (updated here).  -> [(WGCard, "exact"|"wider"|"random"|"")]"""
+        """wants: [(colors, taken, kinds of article)] in priority order; `taken` is the set of article ids the
+        Magic card already uses (updated here).  -> [(WGCard, "exact"|"wider"|"random"|"")]"""
         got: list = [None] * len(wants)
         left = list(range(len(wants)))
         for art in (prefer_art, not prefer_art):
             for step in self.STEPS:
                 rest = []
+                if step == "neutral":   # creatures and spells have articles of their own: they choose last
+                    left.sort(key=lambda n: (len(wants[n][2]), n))
                 for n in left:
-                    i = self._unused(art, step, wants[n][0])
+                    i = self._unused(art, step, wants[n][0], wants[n][2])
                     if i is None:
                         rest.append(n)
                     else:
-                        got[n] = self._use(i, *wants[n])
+                        got[n] = self._use(i, *wants[n][:2])
                 left = rest
         for n in left:                  # every article is used: share, least used first
-            got[n] = self._use(self._reuse(prefer_art, *wants[n]), *wants[n])
+            got[n] = self._use(self._reuse(prefer_art, *wants[n]), *wants[n][:2])
         return got
 
     def _use(self, i: int, target: frozenset, taken: set) -> tuple:
@@ -978,24 +1020,25 @@ def _assign_by_color(units: dict, coll: list, rnd: random.Random, affinities) ->
     def rank(colors, basic=False):
         return 0 if basic and colors else len(colors) or 9
 
-    def draw(wants, prefer_art):        # wants: [(rank, uid, colors)]
+    def draw(wants, prefer_art):        # wants: [(rank, uid, colors, kinds of article)]
         wants.sort(key=lambda w: w[0])
-        res = pool.draw([(cols, taken[uid]) for _, uid, cols in wants], prefer_art)
-        return [(uid, wg, match) for (_, uid, _), (wg, match) in zip(wants, res)]
+        res = pool.draw([(cols, taken[uid], kinds) for _, uid, cols, kinds in wants], prefer_art)
+        return [(uid, wg, match) for (_, uid, _, _), (wg, match) in zip(wants, res)]
 
     # 1) mains, 2) DFC backs (both show art), 3) name-only sub-names
     wants = []
     for uid in uids:
         cols, basic = _main_colors(units[uid])
-        wants.append((rank(cols, basic), uid, cols))
+        wants.append((rank(cols, basic), uid, cols, _main_accepts(units[uid])))
     mains = {uid: (wg, match) for uid, wg, match in draw(wants, True)}
     out = {uid: _new_assignment(uid, u, *mains[uid]) for uid, u in units.items()}
     wants = []
     for uid in uids:
         if _roles_for(units[uid])[0]:
             fl = sfmod.faces(units[uid]["card"])
-            cols, basic = _face_colors(units[uid]["card"], fl[min(1, len(fl) - 1)])
-            wants.append((rank(cols, basic), uid, cols))
+            back = fl[min(1, len(fl) - 1)]
+            cols, basic = _face_colors(units[uid]["card"], back)
+            wants.append((rank(cols, basic), uid, cols, _accepts(units[uid]["card"], back)))
     for uid, wg, match in draw(wants, True):
         out[uid].back, out[uid].back_match = wg, match
     # one round per sub-name position, so the names stay in the order of the card's parts
@@ -1004,7 +1047,7 @@ def _assign_by_color(units: dict, coll: list, rnd: random.Random, affinities) ->
         for uid in uids:
             if _roles_for(units[uid])[1] > k:
                 cols = _sub_colors(units[uid], k + 1)
-                wants.append((rank(cols), uid, cols))
+                wants.append((rank(cols), uid, cols, _sub_accepts(units[uid], k + 1)))
         for uid, wg, _ in draw(wants, False):
             out[uid].subs.append(wg)
     return out

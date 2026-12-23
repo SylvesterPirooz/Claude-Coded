@@ -176,6 +176,15 @@ Magic cards first get articles that suit their color. The color comes from the a
 | Red, Mountain | Mountains, volcanoes | Battles, earthquakes, deserts |
 | Green, Forest | National parks, forests | Plants, animals, fungi |
 
+**Some articles only go on some card types:**
+
+| Article about | Only goes on |
+|---|---|
+| A person or an animal | Creatures (not land creatures) |
+| An event: a battle, election, disaster, tournament, festival... | Instants and sorceries |
+
+Everything else can go on any card. An article nobody has looked up yet could be about any of these, so cards only get one when nothing else is left. `--random` turns this off together with the color matching.
+
 If no matching article is left, the card gets one without a color. A picture always matters more than a match. Articles about people never have a color, and the `Death` tag isn't used. Decks that aren't Magic still get random cards.
 
 **Each article is looked up once.** The tags are saved in `.wgtts-cache/wiki_tags_en.json`, and everything after that reads the file instead of asking Wikipedia: skinning, the counts and `!wg tags`. New articles are looked up at the end of `build` (your Skinner is already finished by then) and by the helper in the background, players' cards included. Wikipedia gets one request for 50 articles about every 5 seconds, so the first time takes around 12 minutes for 6,000 cards. You can stop it with Ctrl+C; the next run goes on from there.

@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, NamedTuple
 
@@ -462,6 +462,8 @@ class Affinity:
     colors: dict[str, Score] = field(default_factory=dict)      # the article's color(s); several: a tie
     people: bool = False                                        # about a person: never has a color
     reasons: dict[str, tuple[str, ...]] = field(default_factory=dict)    # color -> why
+    kind: str = ""                                              # "person" | "animal": only on creature cards;
+                                                                # "event": only on instants and sorceries
 
     @property
     def level(self) -> int:
@@ -662,7 +664,7 @@ _PARENS = re.compile(r"\s*\([^)]*\)")
 
 _BORN = re.compile(r"\b(?:born|died)\s+(?:c\.\s*|in\s+)?(?:\w+\s+){0,2}\d{3,4}\b|\((?:b|d|fl|r)\.\s", re.I)
 _LIFESPAN = re.compile(r"\((?:c\.\s*)?\d{3,4}\s*[–-]\s*(?:c\.\s*)?\d{2,4}\)")
-_JOB = _words(r"politician|statesman|painter|artist|writer|author|poet|novelist|composer|musician|singer|rapper|actor|"
+_JOB_WORDS = (r"politician|statesman|painter|artist|writer|author|poet|novelist|composer|musician|singer|rapper|actor|"
               r"actress|director|journalist|historian|philosopher|theologian|priest|bishop|archbishop|cardinal|"
               r"missionary|monk|nun|saint|king|queen|emperor|empress|prince|princess|duke|duchess|noble(?:man|woman)|"
               r"soldier|officer|general|admiral|engineer|architect|scientist|physicist|chemist|biologist|botanist|"
@@ -670,6 +672,7 @@ _JOB = _words(r"politician|statesman|painter|artist|writer|author|poet|novelist|
               r"businessman|businesswoman|entrepreneur|activist|explorer|mountaineer|(?:foot|basket|base)ball(?:er| player)|"
               r"footballer|player|cricketer|athlete|cyclist|boxer|wrestler|swimmer|coach|teacher|professor|academic|"
               r"economist|sculptor|photographer|criminal|serial killer|scholar|designer|inventor|dancer|editor|translator|critic|diplomat")
+_JOB = _words(_JOB_WORDS)
 
 _WORK_TAGS = frozenset({"Film", "Albums", "Songs", "Novels", "Television", "Video games", "Anime and manga", "Comics",
                         "Webcomics", "Discographies", "Musical Theatre", "Opera", "Role-playing games",
@@ -690,7 +693,42 @@ _WORK_TITLE = re.compile(r"\((?:[^()]*\s)?(?:film|album|song|single|EP|novel|ban
                          r"manga|musical|opera|play|miniseries|soundtrack)\)\s*$", re.I)
 
 _NONE = Affinity()
-_PERSON = Affinity(people=True)
+_PERSON = Affinity(people=True, kind="person")
+
+# People and animals only go on creature cards. Unlike `people`, this has no say in the color, and a wrong
+# hit only keeps an article off the other cards, so it also reads plain job words, bands and peoples.
+_PEOPLE = _things(_JOB_WORDS + r"|(?:\w+ )?bands?|(?:\w+ )?duos?|(?:music(?:al)?|vocal|girl|boy|pop|ethnic|tribal|indigenous) groups?|"
+                  r"(?:indigenous |native )?peoples?|(?:fictional |\w+ )?characters?|superhero(?:es)?|supervillains?|"
+                  r"famil(?:y|ies)(?= (?:from|in)|$)|noble famil(?:y|ies)|dynast(?:y|ies)|clans?|superheroines?|protagonists?|"
+                  r"antagonists?|(?<!-)gods?|goddess(?:es)?|deit(?:y|ies)|demigods?|hero(?:es)?|heroines?|warriors?|seafarers?",
+                  _NEXT + r"|created|appearing|featured|portrayed|played|associated")
+_NOT_PEOPLE = re.compile(r"\b(?:text|media|music|audio|video|image|source|web|record|cd|dvd|mp3|vector) (?:editor|player)|"
+                         r"\b(?:rna|protein|gene|language|font|type|car|engine|radio|frequency|rubber|waist) (?:famil|band|character)|"
+                         r"\bchinese character", re.I)
+_CREATURES = (_ANIMALS + r"|animals?|cats?|dogs?|horses?|racehorses?|pon(?:y|ies)|donkeys?|cattle|cows?|bulls?|sheep|goats?|"
+              r"pigs?|swine|chickens?|ducks?|gee?se|goose|pigeons?|parrots?|owls?|eagles?|penguins?|whales?|dolphins?|porpoises?|"
+              r"seals?(?! of)|elephants?|bears?|wol(?:f|ves)|fox(?:es)?|deer|antelopes?|monkeys?|apes?|gorillas?|chimpanzees?|"
+              r"lemurs?|marsupials?|kangaroos?|hares?|rabbits?|squirrels?|mice|mouse|rats?|shrews?|moles?|carnivorans?|"
+              r"ungulates?|crocodil(?:es?|ians?)|alligators?|tortoises?|geckos?|skinks?|pterosaurs?|trilobites?|ammonites?|"
+              r"octopus(?:es)?|squids?|slugs?|oysters?|clams?|mussels?|barnacles?|lobsters?|copepods?|isopods?|"
+              r"nematodes?|flatworms?|sea (?:slugs?|cucumbers?|urchins?|stars?|anemones?)|starfish|jellyfish|tunicates?|"
+              r"scorpions?|centipedes?|millipedes?|ticks?|flea|fleas|mosquito(?:e?s)?|crickets?|grasshoppers?|cicadas?|"
+              r"dragonfl(?:y|ies)|damselfl(?:y|ies)|weevils?|cockroach(?:es)?|termites?|aphids?|thrips|lice|louse|"
+              r"herbivores?|carnivores?|omnivores?|(?:sea|water|shore|song)birds?|hominids?|felines?|canines?")
+_RANK = (r"(?:sub-?|super-?|infra-?)?(?:species|genus|genera|famil(?:y|ies)|orders?|class(?:es)?|tribes?|clades?|phylum|breeds?|"
+         r"group|types?|variety|hybrid|common names?)")
+_TAXON = _words(_RANK + r" (?:of|for)")
+_TAXON_ANIMAL = _words(_RANK + r" (?:of|for) (?:[\w-]+,? ){0,5}?(?:" + _CREATURES + r")|(?:[\w-]+ )?breeds?(?= of|$)|"
+                       r"(?:" + _CREATURES + r") (?:species|breeds?)(?= |$)")
+_NO_ANIMAL = _words(_PLANTS + r"|\w*virus(?:es)?|bacteri(?:a|um)|archaea|parasitoses|diseases?|proteins?|genes?|dead|wooden")
+_ANIMAL = _things(_CREATURES, _NEXT + r"|common|popular|kept|raised|noted")
+_ANIMAL_TAGS = frozenset({"Animals", "Birds", "Mammals", "Fishes", "Aquarium Fishes", "Insects", "Lepidoptera", "Beetles",
+                          "Spiders", "Gastropods", "Bivalves", "Cephalopods", "Amphibians and Reptiles", "Turtles", "Sharks",
+                          "Cetaceans", "Primates", "Rodents", "Dogs", "Cats", "Dinosaurs"})
+_HEAD = re.compile(r"\s(?:of|for|about|with|to|against|that|which|who|causing|caused|made|depicting|commemorating|describing)\s", re.I)
+
+
+_TITLE_NOTE = re.compile(r"\(([^()]+)\)\s*$")
 
 
 def _subject(desc: str) -> str:
@@ -709,14 +747,108 @@ def _is_person(desc: str, tags) -> bool:
     return bool(_LIFESPAN.search(desc) and _JOB.search(_subject(desc)))
 
 
+# Things that happened (or happen, like a yearly race): these only go on instants and sorceries.
+_HAPPENED = (
+    r"battles?|(?<!cold )wars?|sieges?|invasions?|(?:military |armed |political |border |ethnic |diplomatic )?(?:conflicts?|crisis|crises|"
+    r"confrontations?|standoffs?)|skirmish(?:es)?|raids?|ambush(?:es)?|"
+    r"(?:military|naval|covert|rescue|aerial|bombing|special|political|election|presidential) (?:operations?|campaigns?|offensives?|engagements?|actions?|missions?)|"
+    r"landing operations?|(?:moon|lunar|crewed|amphibious) landings?|blockades?|re-?conquests?|crusades?|"
+    r"ethnic cleansing|(?:forced|mass) (?:relocations?|deportations?|migrations?)|conflagrations?|dust storms?|"
+    r"landing missions?|carnivals?|(?:mass )?starvation|gold rush(?:es)?|championship games?|legal proceedings|"
+    r"protest movements?|economic depressions?|marathons?|(?:space|shuttle|lunar) missions?|"
+    r"offensives?|airstrikes?|rebellions?|revolutions?|revolts?|uprisings?|insurrections?|insurgenc(?:y|ies)|mutin(?:y|ies)|coups?(?: d['’][ée]tat)?|riots?|"
+    r"protests?|demonstrations?|(?:labou?r |general |hunger )?strikes?(?! zone)|massacres?|genocides?|assassinations?|murders?|killings?|"
+    r"executions?|lynchings?|(?:terror(?:ist)? |suicide |arson |knife |cyber)?attacks?|bombings?|shootings?|stabbings?|hijackings?|kidnappings?|"
+    r"abductions?|robber(?:y|ies)|heists?|disappearances?|scandals?|incidents?|(?:political )?affairs?|"
+    r"disasters?|accidents?|crash(?:es)?|collisions?|derailments?|shipwrecks?|sinkings?|explosions?|(?:wild|bush|forest )?fires?|floods?|"
+    r"hurricanes?|typhoons?|(?:tropical |extratropical )?(?:cyclones?|storms?)|tornado(?:e?s)?|tornado outbreaks?|blizzards?|heat ?waves?|droughts?|"
+    r"famines?|earthquakes?|tsunamis?|landslides?|rockslides?|avalanches?|(?:volcanic )?eruptions?|(?:solar |lunar )?eclipses?|"
+    r"epidemics?|pandemics?|outbreaks?|(?:\w+ )?events?(?: results)?|"
+    r"elections?|by-elections?|referendums?|referenda|coronations?|weddings?|funerals?|(?:\w+ )?ceremon(?:y|ies)|inaugurations?|"
+    r"trials?|expeditions?|voyages?|evacuations?|space ?flights?|space missions?|"
+    r"conferences?|symposi(?:um|a)|(?:diplomatic|summit) meetings?|festivals?|expositions?|world'?s fairs?|exhibitions?(?! (?:cent|hall|building))|"
+    r"parades?|(?:concert )?tours?|concerts?|tournaments?|championships?|(?:\w+ )?competitions?|contests?|olympics|(?:olympic|commonwealth|asian) games|"
+    r"(?:horse|auto|motor|cycling|road|sailing|endurance|foot|boat|bicycle|car|yacht) ?races?|(?:football|cricket|tennis|chess|boxing|rugby|basketball|baseball|"
+    r"hockey|college football|bowl) (?:games?|match(?:es)?)|(?:competition |championship |tournament )?seasons?")
+_EVENT = _things(_HAPPENED, _NEXT + r"|results|held|hosted")
+_CONCEPT = re.compile(rf"(?:{_HAPPENED})", re.I)       # "War", "Festival": the idea, not something that happened
+_EVENTS_OF = _words(r"(?:series|waves?|string|spate|sequence|set|group) of (?:[\w-]+ ){0,3}?(?:" + _HAPPENED + r")")
+_EVENT_TITLE = re.compile(r"^\d{3,4} in |\bat the (?:\d{4} |[IVXLC]+ )|^\d{4}\b.*\b(?:Games|Cup|Open|Grand Prix|Bowl)\b", re.I)
+# Well-known events are often described loosely ("1789-1799 sociopolitical change in France"), but named plainly.
+_EVENT_NAME = re.compile(
+    r"^(?:the )?(?:[\w'’.-]+ ){0,3}?(?:battle|siege|sinking|assassination|murder|killing|bombing|invasion|storming|burning|"
+    r"evacuation|partition|defenestrations?) of |"
+    r"^(?:the )?great (?:[\w'’-]+ )?(?:fire|famine|plague|flood) of |"
+    r"\s(?:war|revolution|rebellion|uprising|revolt|mutiny|crusade|massacre|invasion|incident|disaster|crisis|plot|riots?|"
+    r"protests?|earthquake|famine|pandemic|landings|trials?|conference|gold rush)$", re.I)
+_EVENT_NAME_DATED = re.compile(r"^(?:the )?(?:fall|congress|destruction|death|surrender|liberation) of ", re.I)
+_YEAR = re.compile(r"\b\d{3,4}s?\b")
+_NAMED_AFTER = _words(r"memorials?|monuments?|museums?|parks?|cemeter(?:y|ies)|sites?|buildings?|streets?|villages?|towns?|"
+                      r"communit(?:y|ies)|ships?|compan(?:y|ies)|organi[sz]ations?|part(?:y|ies)|teams?|theor(?:y|ies)|concepts?|"
+                      r"doctrines?|terms?|magazines?|websites?|statues?|sculptures?|reliefs?|books?|articles?|cocktails?|"
+                      r"roller coasters?|rides?|brands?|genres?|styles?|types?|forms?")
+_SHOW = _words(r"(?:tv|television|web|radio|anime|drama) (?:series|show|season|program(?:me)?)|"
+               r"episodes?|fictional")
+
+
+def _is_event(title: str, desc: str) -> bool:
+    if title.startswith(("List of ", "Lists of ")) or _WORK_TITLE.search(title) or _SHOW.search(desc):
+        return False
+    text = _PARENS.sub("", desc).strip()
+    if not text:
+        return bool(_EVENT_TITLE.search(title) or _EVENT.search(_subject(title)))
+    if " " not in title and _CONCEPT.fullmatch(title):
+        return False
+    subject = _subject(desc)
+    head = _HEAD.split(subject, maxsplit=1)[0]
+    if _EVENT.search(head) or _EVENTS_OF.search(text):
+        return True
+    if _WORK.search(desc) or _NAMED_AFTER.search(head):
+        return False
+    return bool(_EVENT_NAME.search(_PARENS.sub("", title)) or (_EVENT_NAME_DATED.search(title) and _YEAR.search(desc)))
+
+
+def _living(title: str, desc: str, tags) -> str:
+    """"animal", "person" or "": what the article itself is about, not a place, work or illness of theirs."""
+    if title.startswith(("List of ", "Lists of ")):
+        return ""
+    text = _PARENS.sub("", desc).strip()
+    m = _TAXON_ANIMAL.search(text)
+    if m and not _NO_ANIMAL.search(text[:m.end()]):
+        return "animal"
+    if tags & _ANIMAL_TAGS and (not text or _TAXON.search(text)) and not _NO_ANIMAL.search(text):
+        return "animal"
+    if m := _TITLE_NOTE.search(title):              # "Secretariat (horse)", "Thor (character)"
+        if _ANIMAL.search(m.group(1)):
+            return "animal"
+        if _PEOPLE.search(m.group(1)) and not _WORK_TITLE.search(title):
+            return "person"
+    head = _HEAD.split(_subject(desc), maxsplit=1)[0]
+    if _ANIMAL.search(head) and not _NO_ANIMAL.search(head):
+        return "animal"
+    if _PEOPLE.search(head) and not _NOT_PEOPLE.search(head):
+        return "person"
+    return ""
+
+
 def classify(entry: Mapping | None) -> Affinity:
-    """The Magic color(s) of one record entry. Pure; cheap enough for a whole collection."""
+    """The Magic color(s) of one record entry, and whether it is about a person, an animal or an event.
+    Pure; cheap enough for a whole collection."""
     if not entry:
         return _NONE
     title, desc = entry.get("t") or "", entry.get("d") or ""
+    # "Murder of ..." has the Biography tag as well, but not a birth year
+    event = _is_event(title, desc) and not _BORN.search(desc)
+    a = _colors(entry, event)
+    kind = "event" if event else a.kind or _living(title, desc, {t.split("/", 1)[0] for t in entry.get("p") or ()})
+    return replace(a, kind=kind) if kind != a.kind else a
+
+
+def _colors(entry: Mapping, event: bool = False) -> Affinity:
+    title, desc = entry.get("t") or "", entry.get("d") or ""
     tags = [t.split("/", 1)[0] for t in entry.get("p") or ()]
     tagset = set(tags)
-    if _is_person(desc, tagset):
+    if not event and _is_person(desc, tagset):
         return _PERSON
     if tagset & _WORK_TAGS or _WORK.search(desc) or _WORK_TITLE.search(title):
         return _NONE                    # about a work or a team, whatever its name or plot says
@@ -828,6 +960,7 @@ def tag_stats(cache: Path, lang: str, cards: Iterable, has_art: Callable[[int], 
     An article with two colors counts in both. has_art(id) overrides the cards' own art path."""
     affinities = load_affinities(cache, lang)
     out = {"total": 0, "looked_up": 0, "not_looked_up": 0, "people": 0, "no_color": 0,
+           "kinds": {"person": 0, "animal": 0, "event": 0},
            "colors": {c: {"exact": 0, "exact_art": 0, "wider": 0, "wider_art": 0} for c in COLORS}}
     seen = set()
     for card in cards:
@@ -843,6 +976,8 @@ def tag_stats(cache: Path, lang: str, cards: Iterable, has_art: Callable[[int], 
             out["not_looked_up"] += 1
             continue
         out["looked_up"] += 1
+        if a.kind:
+            out["kinds"][a.kind] += 1
         if a.people:
             out["people"] += 1
         elif not a.colors:
@@ -873,6 +1008,10 @@ def describe_card(entry: Mapping | None, affinity: Affinity | None = None) -> li
         for c in a.colors:
             prefix = f"Why {COLOR_NAMES[c]}: " if len(a.colors) > 1 else "Why: "
             lines.append(prefix + "; ".join(a.reasons.get(c, ())))
+    if a.kind:
+        lines.append({"person": "About a person: only goes on creature cards",
+                      "animal": "About an animal: only goes on creature cards",
+                      "event": "About an event: only goes on instants and sorceries"}[a.kind])
     if entry.get("gone"):
         lines.append("The article no longer exists on Wikipedia.")
     return lines
