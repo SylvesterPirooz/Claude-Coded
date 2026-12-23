@@ -71,7 +71,8 @@ TEST_ALLOWED_HOSTS: set[str] = set()
 M_START = ("WikiGacha: importing your collection: {count:,} cards found. Making your card sheets; "
            "this can take a few minutes.")
 M_HALF = "WikiGacha: import about halfway ({done}/{total} sheets)."
-M_DONE = ("WikiGacha: done! Your collection is ready ({count:,} cards). Select a deck (drag a box around it "
+M_NOART = " {left:,} of your cards have no picture and were left out."
+M_DONE = ("WikiGacha: done! Your collection is ready ({count:,} cards).{noart} Select a deck (drag a box around it "
           "or Ctrl+click) and click Skin selected to use your cards. You can now delete the uploaded backup from "
           "Modding > Assets (its link keeps working for anyone who has it, so keep your passphrase strong).")
 E_DOWNLOAD = ("WikiGacha: import failed: couldn't download the file from that link ({reason}). Nothing was "
@@ -122,6 +123,7 @@ class PlayerOptions:
     cache_dir: Path = CACHE_DIR
     cloud_folder: str = PLAYERS_FOLDER
     name_prefix: str = ""                 # tests: "zz_wgtest_"
+    include_no_art: bool = False          # also put a player's cards without art on their sheets
     upload: bool = True                   # False: file:// sheet URLs (offline tests only)
     max_bytes: int = MAX_BACKUP_BYTES
     allow_file_urls: bool = False         # tests only: accept file:// backup links
@@ -417,6 +419,12 @@ def player_collection(cache, sid) -> tuple[str, list] | None:
 
 
 # ---------------------------------------------------------------- payload
+def collection_files(cache) -> list[Path]:
+    """collection.json of every saved player that has one."""
+    files = (player_dir(cache, e["steam_id"]) / "collection.json" for e in list_players(cache))
+    return [f for f in files if f.is_file()]
+
+
 def payload_hash(lang: str, sheets_baked: list[dict]) -> str:
     canon = json.dumps({"lang": lang, "sheets": sheets_baked}, ensure_ascii=True, separators=(",", ":"),
                        sort_keys=True)
@@ -549,9 +557,9 @@ def import_player(tts, req: ImportRequest, opts: PlayerOptions, notify, log=plog
     and payload are only written after everything succeeded)."""
     from . import render
     from .art import ArtCache, ArtCancelled, ArtRequest
-    from .build import (BuildError, BuildResult, Manifest, _cloud_index_or_none, art_digest, art_progress,
-                        baked_card, card_token, cards_from_data, plan_sheets, refresh_card_index, render_sheet,
-                        upload_file, write_collection_cache)
+    from .build import (BuildError, BuildResult, Manifest, _cloud_index_or_none, art_digest, art_pool,
+                        art_progress, baked_card, card_token, cards_from_data, plan_sheets, refresh_card_index,
+                        render_sheet, upload_file, write_collection_cache)
     from .cards import art_source
 
     t0 = time.monotonic()
@@ -620,11 +628,14 @@ def import_player(tts, req: ImportRequest, opts: PlayerOptions, notify, log=plog
         apl.close()
     check_cancel()
 
-    # 6. placement (collection.json for Magic is written with the payload, after success)
+    # 6. placement (collection.json for Magic is written with the payload, after success, and
+    # keeps every card; the sheets are art-only unless include_no_art)
+    pool, _left = art_pool(cards, art_paths, opts.include_no_art, lambda m: log(f"{tag} {m.strip()}"))
     platform_paths.private_mkdir(pdir / "sheets")
     manifest = Manifest.load(pdir / "manifest.json")
-    tokens = {c.id: card_token(c, art_digest(art_paths.get(c.id))) for c in cards}
-    notes = plan_sheets(manifest, [c.id for c in cards], tokens, render.RENDER_VERSION, lang, rebuild=False)
+    old_urls = [s.get("url") for s in manifest.sheets if isinstance(s, dict) and s.get("url")]
+    tokens = {c.id: card_token(c, art_digest(art_paths.get(c.id))) for c in pool}
+    notes = plan_sheets(manifest, [c.id for c in pool], tokens, render.RENDER_VERSION, lang, rebuild=False)
     for n in notes:
         log(f"{tag} note: {n}")
     refresh_card_index(manifest, by_id)
@@ -702,12 +713,14 @@ def import_player(tts, req: ImportRequest, opts: PlayerOptions, notify, log=plog
     write_collection_cache(cache, lang, cards, rawrec, art_paths, path=pdir / "collection.json")
     _write_private(pdir / "payload.json", text)
     phash = json.loads(text)["hash"]
-    entry = {"name": name, "lang": lang, "count": len(cards), "sheets": len(sheets), "hash": phash,
+    entry = {"name": name, "lang": lang, "count": len(pool), "total": len(cards), "sheets": len(sheets), "hash": phash,
              "built": built, "imported": datetime.now().isoformat(timespec="seconds"),
              "cloud_folder": opts.cloud_folder if opts.upload else "file"}
     reg = Registry.load(cache)
     reg.set(sid, entry)
-    reg.add_urls([b["url"] for b in baked if opts.upload])
+    # (the previous sheets' URLs too: cards skinned with them stay restorable after a repack)
+    reg.add_urls([u for u in old_urls if isinstance(u, str) and u.startswith("http")]
+                 + [b["url"] for b in baked if opts.upload])
     reg.save()
 
     # 9. push to every multiplayer Skinner on the table
@@ -732,7 +745,9 @@ def import_player(tts, req: ImportRequest, opts: PlayerOptions, notify, log=plog
         _send_known(link, reg.url_history, log)
 
     reused = len(sheets) - uploaded
-    log(f"{tag} imported {len(cards):,} cards: {len(sheets)} sheet{'s' if len(sheets) != 1 else ''} "
+    log(f"{tag} imported {len(pool):,} cards" + (f" ({len(cards) - len(pool):,} without art left out)"
+                                                  if len(pool) < len(cards) else "")
+        + f": {len(sheets)} sheet{'s' if len(sheets) != 1 else ''} "
         + (f"({uploaded} uploaded, {reused} already in the cloud)" if opts.upload else "(local test, not uploaded)")
         + f" in {fmt_duration(time.monotonic() - t0)}")
     return entry
@@ -855,7 +870,9 @@ class BackgroundWorker:
         ok, text = False, E_INTERNAL
         try:
             entry = import_player(self.tts, req, self.opts, notify, self.log, self.cancel)
-            ok, text = True, M_DONE.format(count=int(entry.get("count") or 0))
+            count = int(entry.get("count") or 0)
+            left = max(0, int(entry.get("total") or count) - count)
+            ok, text = True, M_DONE.format(count=count, noart=M_NOART.format(left=left) if left else "")
             self.done_imports += 1
         except PlayerImportError as e:
             self.log(f"[{name}] import failed: {e.terminal}")

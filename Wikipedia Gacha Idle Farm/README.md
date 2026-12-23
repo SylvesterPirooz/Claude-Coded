@@ -18,6 +18,19 @@ You don't install or run anything. The host runs the program; you only use the *
 7. **Select (highlight) a deck or cards first:** drag a box around them, or Ctrl+click each one, so they glow. With nothing selected the Skinner only reminds you to select something.
 8. Click **Skin selected**. Click it again to reroll. **Restore selected** puts the original faces back. Magic cards stay fully playable: only the name, picture and flavor text change.
 
+**Look up a skinned card**
+
+Select skinned cards, then type one of these in the chat. Only you see the answer, and the command itself doesn't show in the chat.
+
+| Type | What you get |
+|---|---|
+| `!wg tags` | The Wikipedia article on the card, its tags and the Magic color it suits (also **Card tags** when you right-click the Skinner) |
+| `!wg link` | The article's Wikipedia address |
+| `!wg skin` / `!wg restore` | The same as the two buttons |
+| `!wg help` | This list |
+
+A deck only gives totals, a face-down deck only how many of its cards are skinned, and face-down cards give nothing, so nobody learns what's hidden. Tags need the host's helper; the link works without it.
+
 **Good to know**
 
 - **"Wrong passphrase, or the file is damaged":** the passphrase must match the one you typed when exporting, exactly. To check it, import the same file on wikigacha.com (Collection → Import); importing there never deletes cards.
@@ -98,6 +111,20 @@ This reads the newest backup in `Exports/` with the passphrase in `.encryption/p
 
 Run it again after farming: only new or changed sheets are rendered and uploaded.
 
+**Only cards with a picture go on the sheets.** Cards whose backup has no picture (or whose picture couldn't be downloaded) would only show a "NO IMAGE" face, so they're left out of the sheets and the Skinner. The build says how many, for example `3,577 cards without art left out (use --include-no-art to keep them)`. Add `--include-no-art` to keep them. If none of your cards has a picture, every card is used anyway. Magic decks still use every card for names.
+
+**Repacking:** when the sheets are on average less than 85% full (for example after the cards without art were left out), every card is moved onto full sheets and the build says so, for example `repacked 3,663 cards into 53 full sheets (was 104)`. All those sheets are uploaded again once. Otherwise cards keep their places and unchanged sheets aren't uploaded again.
+
+**Removing old sheets from your cloud (`--prune-cloud`):** after a build that worked completely, this deletes the sheet files in the build's cloud folder that earlier builds from this cache (`.wgtts-cache`) made and the new build doesn't use. It only touches files named like `wikigacha_sheet_<code>.jpg` whose link this cache has on record, so the new Skinner can still restore decks skinned with them. Magic faces, players' sheets, the back and logo in use, sheets from another cache or computer, and any other file are never deleted. It does nothing with `--no-upload` or `--limit`, if the build failed, or if the cache has no readable record of earlier builds (for example after you deleted `.wgtts-cache`). It prints one line, for example `Removed 136 old sheets (580 MB) from cloud folder 'WikiGacha'. Their links may keep working for a while.` On your collection expect roughly 130-140 old sheets to go, since earlier builds already left some unused sheets behind.
+
+To switch to picture-only sheets and delete the old ones, run this once:
+
+```bash
+cd "/home/slyberhaxorkoota/Claude Coded Projects/Wikipedia Gacha Idle Farm" && .venv/bin/python wikigacha_tts.py build --spawn --prune-cloud
+```
+
+Decks you skinned with the old sheets can still be restored. Once those sheets are deleted, their skinned faces may show blank or broken pictures (TTS may still have them cached). Click **Restore selected** on such decks, then skin them again if you like. Use only the new Skinner from then on: an older Skinner (in a saved game, or a saved object from before) still points at the deleted sheets, so decks it skins would show missing pictures. `--spawn` replaces the one on your table; in other saved games, delete the old Skinner and load **WikiGacha Skinner** from Saved Objects.
+
 Add `--no-upload --preview 5` to try it locally first. That builds "WikiGacha Skinner (local test)", which only shows on your computer, and writes 5 sample faces to `.wgtts-cache/previews/`.
 
 ## Use it in a game
@@ -132,10 +159,42 @@ How it works and what to know:
 - **Restore:** `restore` or **Restore selected** puts everything back exactly.
 - **Transform buttons:** an importer's Transform button switches between the two skinned sides of a double-faced card. PgUp/PgDn shows the real cards too.
 - **Uploads:** faces are uploaded to the `WikiGachaMTG` folder of your TTS cloud so other players see them. Uploads are public and permanent. Add `--no-upload` to keep them local; then only you see the faces.
-- **Other options:** `--seed N` makes the WikiGacha card choice repeatable.
+- **Other options:** `--seed N` makes the WikiGacha card choice repeatable. `--random` turns color matching off (see below).
 - **Network:** the first run downloads Scryfall's list of card names (about 740 KB, refreshed weekly). Only names on that list are ever looked up.
 - **Run `build` first:** it writes the collection cache that `skin` and `watch` read, and it puts the Magic-aware Skinner on the table.
 - **Shuffling while skinning:** if a deck is shuffled while its faces are being made, that deck is left unchanged. Click again.
+
+### Articles that match a card's color
+
+Magic cards first get articles that suit their color. The color comes from the article's Wikipedia tags (the WikiProjects it belongs to) and its short description:
+
+| Color | Exact theme (first choice) | Wider theme (second choice) |
+|---|---|---|
+| White, Plains | Places of worship, religion | Law, castles, hospitals |
+| Blue, Island | Energy and technology | Rivers, seas, science, schools |
+| Black, Swamp | Cemeteries, burials, historical sites, diseases and plagues | (none) |
+| Red, Mountain | Mountains, volcanoes | Battles, earthquakes, deserts |
+| Green, Forest | National parks, forests | Plants, animals, fungi |
+
+If no matching article is left, the card gets one without a color. A picture always matters more than a match. Articles about people never have a color, and the `Death` tag isn't used. Decks that aren't Magic still get random cards.
+
+**Each article is looked up once.** The tags are saved in `.wgtts-cache/wiki_tags_en.json`, and everything after that reads the file instead of asking Wikipedia: skinning, the counts and `!wg tags`. New articles are looked up at the end of `build` (your Skinner is already finished by then) and by the helper in the background, players' cards included. Wikipedia gets one request for 50 articles about every 5 seconds, so the first time takes around 12 minutes for 6,000 cards. You can stop it with Ctrl+C; the next run goes on from there.
+
+See how many of your cards suit each color:
+
+```bash
+cd "/home/slyberhaxorkoota/Claude Coded Projects/Wikipedia Gacha Idle Farm" && .venv/bin/python wikigacha_tts.py tags
+```
+
+| Command | What it does |
+|---|---|
+| `tags update` | Looks up the articles that are still missing (`--refetch` asks again about all of them) |
+| `tags card` | Shows the article, tags and color of the skinned cards you selected in TTS |
+| `tags find WORD` | Lists your cards whose title, description or tags contain the word |
+| `skin --random`, `watch --random` | Skins without color matching |
+| `build --no-tags`, `watch --no-tag-lookup` | Doesn't look up new articles |
+
+Only English cards have these tags; other languages are skinned at random. The chat commands need a Skinner built after this feature was added: run `build --spawn` once, restart `watch` if it was running, and replace the Skinner in older saved games.
 
 ## Multiplayer: players use their own cards
 
@@ -147,7 +206,7 @@ Players who join your table from their own computers can skin decks with **their
 cd "/home/slyberhaxorkoota/Claude Coded Projects/Wikipedia Gacha Idle Farm" && .venv/bin/python wikigacha_tts.py watch
 ```
 
-While a player imports, your terminal shows one line that updates in place instead of a line per card sheet, for example `[Alice] rendering + uploading to TTS cloud: 37/104 sheets (2,590/7,240 cards)`, then one summary line: `[Alice] imported 7,240 cards: 104 sheets (98 uploaded, 6 already in the cloud) in 6m12s`. If the output goes to a file instead of a terminal, it's printed at every 10% instead.
+While a player imports, your terminal shows one line that updates in place instead of a line per card sheet, for example `[Alice] rendering + uploading to TTS cloud: 37/53 sheets (2,590/3,663 cards)`, then one summary line: `[Alice] imported 3,663 cards (3,577 without art left out): 53 sheets (47 uploaded, 6 already in the cloud) in 3m10s`. Like the host's build, only cards with a picture go on a player's sheets (start the helper with `--include-no-art` to keep the others). If the output goes to a file instead of a terminal, it's printed at every 10% instead.
 
 **What players see:** they click **Import my collection** on the Skinner (or right-click it). TTS can't open a file browser on another player's computer from a script, so the Skinner walks them through TTS's own Assets window (Modding → Assets; older TTS help pages call it the Cloud Manager) in three short steps, in boxes only they see:
 
@@ -195,6 +254,7 @@ Everything on the host also runs on Windows. The players' side is only TTS's own
 | Build | `.venv\Scripts\python.exe wikigacha_tts.py build --spawn` | `.venv/bin/python wikigacha_tts.py build --spawn` |
 | Helper | `.venv\Scripts\python.exe wikigacha_tts.py watch` | `.venv/bin/python wikigacha_tts.py watch` |
 | Skin / restore / status | `.venv\Scripts\python.exe wikigacha_tts.py skin` (or `restore`, `status`) | `.venv/bin/python wikigacha_tts.py skin` (or `restore`, `status`) |
+| Tags | `.venv\Scripts\python.exe wikigacha_tts.py tags` (or `tags update`, `tags card`, `tags find WORD`) | `.venv/bin/python wikigacha_tts.py tags` (or `tags update`, `tags card`, `tags find WORD`) |
 | Saved players | `.venv\Scripts\python.exe wikigacha_tts.py players list` (or `forget NAME`, `attach`) | `.venv/bin/python wikigacha_tts.py players list` (or `forget NAME`, `attach`) |
 
 The TTS command-line tool is found at `%USERPROFILE%\.tts\tts.exe` or next to the game in your Steam library (set `WGTTS_TTS` to its full path if it's somewhere else). Saved Objects go to `Documents\My Games\Tabletop Simulator\Saves\Saved Objects` (OneDrive Documents too; set `WGTTS_SAVED_OBJECTS` to override). The card fonts are included in `wgtts/fonts/`.
@@ -210,5 +270,7 @@ Windows notes: on Windows, "readable only by you" depends on the folder: keep th
 - **Built-in decks** (like the standard playing cards) have no custom back, so their skinned cards get the WikiGacha back. Skin the whole deck together, including cards in hands and discards. Otherwise skinned cards can be told apart face down.
 - **Decks with a different back on each card** are skipped, since their backs carry game information.
 - **Deck size:** a deck of up to 70 cards uses one card sheet. Bigger decks use the fewest sheets possible.
-- **Uploads are effectively public and permanent.** Cloud URLs keep working even after you delete the file. Card text is from Wikipedia (CC BY-SA 4.0); images keep their own licences.
+- **Uploads are effectively public and permanent.** Cloud URLs keep working even after you delete the file, at least for a while. Card text is from Wikipedia (CC BY-SA 4.0); images keep their own licences.
+- **Cards without a picture** are left off the sheets unless you add `--include-no-art` (to `build`, or to `watch` for players' imports). Players' imports are picture-only too.
+- **`--prune-cloud` deletes files for good.** It only removes old sheet files (`wikigacha_sheet_*.jpg`) that earlier builds from the same cache made and that no manifest in that cache still uses. Sheets made from another computer or another `--cache-dir` are left alone. Decks skinned with deleted sheets still restore with **Restore selected** on the new Skinner; replace older Skinners (see above).
 - **Host only:** the Skinner's script runs on the host, and so do `build --spawn`, `skin`, `restore` and `watch`. Other players only click the Skinner's buttons.

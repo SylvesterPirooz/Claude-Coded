@@ -10,11 +10,19 @@ real placement):
    "cards":{"<id>":{"title":…,"sheet":<index>,"slot":<0-based>}},
    "url_history":[every sheet URL ever baked]}   # baked as "known" so old skins restore
 
+Art-only (default): only cards with usable art (a cached image, not masked) go on the sheets
+and into the Skinner's pool; --include-no-art keeps the "NO IMAGE" faces too. A collection
+with no art at all falls back to every card. The Magic collection cache stays complete.
+
 Incremental rules: placed cards keep their sheet/slot; a sheet whose hash is unchanged
 and that has a url is neither re-rendered nor re-uploaded; new cards (seed-shuffled)
 top up the last sheet if it has room, then fill new sheets; existing sheets are never
-reshuffled (--rebuild reshuffles everything). A RENDER_VERSION change changes every
-sheet hash, so everything is re-rendered and re-uploaded with the same placement.
+reshuffled (--rebuild reshuffles everything). When the cards would fit in noticeably fewer
+sheets (needs_repack: e.g. after half the cards were left out) every card is repacked into full
+sheets, in its existing relative order. A sheet whose hash didn't change keeps its URL. A
+RENDER_VERSION change changes every sheet hash, so everything is re-rendered and re-uploaded
+with the same placement. Every URL an old sheet had stays in url_history (restore keeps working
+after --prune-cloud deletes those files).
 The manifest is saved after every render and every upload, so an interrupted build
 resumes where it stopped.
 """
@@ -82,6 +90,8 @@ class BuildOptions:
     preview: int = 0
     lang: str | None = None
     name_prefix: str = ""                   # prefix for cloud file names (tests: "zz_wgtest_")
+    include_no_art: bool = False            # also put cards without art on the sheets
+    prune_cloud: bool = False               # after a successful upload, delete our unreferenced sheets
     cache_dir: Path = CACHE_DIR
     saved_objects_dir: Path | None = None   # None: default_saved_objects(tts) (TTS's own folder)
     skinner_path: Path = SKINNER_LUA
@@ -99,6 +109,10 @@ class BuildResult:
     art_ok: int = 0
     art_missing: int = 0
     art_masked: int = 0
+    pool: int = 0                           # cards on the sheets (the Skinner's pool)
+    left_out: int = 0                       # cards without art left out (art-only)
+    pruned: int = 0                         # old sheet files deleted from the cloud (--prune-cloud)
+    pruned_bytes: int = 0
     object_file: Path | None = None
     thumb_file: Path | None = None
     spawned_guid: str | None = None
@@ -178,6 +192,29 @@ def sheet_hash(render_version: str, ids: list[int], tokens: dict[int, str]) -> s
     return h.hexdigest()
 
 
+def remember_urls(d: dict, urls) -> None:
+    """Append http(s) URLs to the manifest's url_history (no duplicates, order kept)."""
+    hist = [u for u in d.get("url_history") or [] if isinstance(u, str)]
+    have = set(hist)
+    for u in urls:
+        if isinstance(u, str) and u.startswith("http") and u not in have:
+            hist.append(u)
+            have.add(u)
+    if hist or "url_history" in d:
+        d["url_history"] = hist
+
+
+def needs_repack(n_sheets: int, n_cards: int) -> bool:
+    """Would the cards fit in noticeably fewer sheets? (e.g. after half the cards were left out).
+    Then plan_sheets repacks everything into full sheets; otherwise placement stays incremental."""
+    ideal = -(-n_cards // SHEET_CAP)
+    if n_sheets <= ideal:
+        return False
+    # only on a low average fill: losing a few percent of the cards (which would re-upload every
+    # sheet on a repack) keeps the incremental placement
+    return n_cards < 0.85 * n_sheets * SHEET_CAP
+
+
 def plan_sheets(manifest: Manifest, ids: list[int], tokens: dict[int, str], render_version: str,
                 lang: str, rebuild: bool, rng: random.Random | None = None) -> list[str]:
     """Update manifest placement in place for the current card ids. Returns notes."""
@@ -187,7 +224,12 @@ def plan_sheets(manifest: Manifest, ids: list[int], tokens: dict[int, str], rend
     if d and d.get("lang") not in (None, lang) and not rebuild:
         notes.append(f"collection language changed ({d.get('lang')} -> {lang}): rebuilding all sheets")
     current = set(ids)
+    # every URL the old sheets had stays in url_history (baked as "known"), so cards skinned with
+    # them are still recognised and restored after a repack/rebuild, even if those files are gone
+    remember_urls(d, [s.get("url") for s in d.get("sheets") or [] if isinstance(s, dict)])
     old_sheets = [] if fresh else [s for s in d.get("sheets", []) if isinstance(s, dict)]
+    # an unchanged image (same hash) keeps its uploaded URL even if it moves in the list
+    old_urls = {s.get("hash"): s.get("url") for s in old_sheets if s.get("hash") and s.get("url")}
     sheets: list[dict] = []
     placed: set[int] = set()
     removed = 0
@@ -202,7 +244,7 @@ def plan_sheets(manifest: Manifest, ids: list[int], tokens: dict[int, str], rend
         if cards:
             sheets.append({"hash": s.get("hash"), "cards": cards, "url": s.get("url"), "file": s.get("file")})
     if removed:
-        notes.append(f"{removed} card(s) not in this backup were dropped from their sheets")
+        notes.append(f"{removed:,} card(s) no longer on the sheets (not in this backup, or left out) were dropped")
     new = [i for i in ids if i not in placed]
     if new:
         rng = rng or random.Random(int(hashlib.sha256(",".join(map(str, sorted(new))).encode()).hexdigest()[:16], 16))
@@ -214,10 +256,17 @@ def plan_sheets(manifest: Manifest, ids: list[int], tokens: dict[int, str], rend
             new = new[room:]
         for k in range(0, len(new), SHEET_CAP):
             sheets.append({"hash": None, "cards": new[k:k + SHEET_CAP], "url": None, "file": None})
+    if needs_repack(len(sheets), sum(len(s["cards"]) for s in sheets)):
+        flat = [c for s in sheets for c in s["cards"]]        # each card's existing relative order
+        was = len(old_sheets)
+        sheets = [{"hash": None, "cards": flat[k:k + SHEET_CAP], "url": None, "file": None}
+                  for k in range(0, len(flat), SHEET_CAP)]
+        notes.append(f"repacked {len(flat):,} cards into {len(sheets):,} full sheet{'s' if len(sheets) != 1 else ''}"
+                     f" (was {was:,})")
     for s in sheets:
         h = sheet_hash(render_version, s["cards"], tokens)
         if h != s["hash"]:
-            s["hash"], s["url"] = h, None
+            s["hash"], s["url"] = h, old_urls.get(h)
         s["file"] = f"sheets/{h}.jpg"
     d["version"] = MANIFEST_VERSION
     d["render_version"] = render_version
@@ -226,6 +275,28 @@ def plan_sheets(manifest: Manifest, ids: list[int], tokens: dict[int, str], rend
     d.setdefault("logo", {"hash": None, "url": None})
     d["sheets"] = sheets
     return notes
+
+
+def has_art(card: CardView, art_paths: dict) -> bool:
+    """Usable art: a cached image that isn't masked."""
+    return bool(art_paths.get(card.id)) and not card.image_masked
+
+
+def art_pool(cards: list[CardView], art_paths: dict, include_no_art: bool, log=print
+             ) -> tuple[list[CardView], int]:
+    """The cards that go on the sheets: only those with art, unless include_no_art (or no card
+    has art: then all of them, with a warning; the Skinner is never built empty).
+    Returns (pool, number left out)."""
+    if include_no_art:
+        return list(cards), 0
+    pool = [c for c in cards if has_art(c, art_paths)]
+    if not pool:
+        log("  warning: no card has art; keeping every card on the sheets")
+        return list(cards), 0
+    left = len(cards) - len(pool)
+    if left:
+        log(f"  {left:,} card{'s' if left != 1 else ''} without art left out (use --include-no-art to keep them)")
+    return pool, left
 
 
 def refresh_card_index(manifest: Manifest, cards: dict[int, CardView]) -> None:
@@ -524,13 +595,17 @@ def build(opts: BuildOptions, tts=None, log=print) -> BuildResult:
     if opts.limit:
         res.notes.append("--limit: the collection cache for Magic decks was not updated")
     else:
-        p = write_collection_cache(cache, lang, cards, raw, art_paths)
+        p = write_collection_cache(cache, lang, cards, raw, art_paths)     # every card, art or not
         log(f"  wrote {p.name} (for Magic decks)")
+
+    # 2c. the sheets' cards: art-only unless --include-no-art
+    pool, res.left_out = art_pool(cards, art_paths, opts.include_no_art, log)
+    res.pool = len(pool)
 
     # 3. previews
     if opts.preview:
         pdir = cache / "previews"
-        for c in cards[:opts.preview]:
+        for c in pool[:opts.preview]:
             out = pdir / f"{c.id}.png"
             _save_png(_render_one(render, c, art_paths.get(c.id), res), out)
             res.previews.append(out)
@@ -546,13 +621,21 @@ def build(opts: BuildOptions, tts=None, log=print) -> BuildResult:
             old.save()
             legacy.unlink(missing_ok=True)
     manifest = Manifest.load(main_path)
+    # --prune-cloud deletes only sheets this cache's earlier builds made (their URLs are in its
+    # url_history, so the new Skinner can restore decks skinned with them): no usable record of
+    # earlier builds (first build here, or a missing/unreadable manifest) -> no pruning
+    had_history = bool(manifest.data)
     if opts.limit:
         # a quick --limit test must not disturb the real placement: plan on a copy
         manifest.path = cache / f"manifest_{lang}_limit.json"
-    tokens = {c.id: card_token(c, art_digest(art_paths.get(c.id))) for c in cards}
+    tokens = {c.id: card_token(c, art_digest(art_paths.get(c.id))) for c in pool}
     rng = random.Random(random.SystemRandom().getrandbits(64)) if opts.rebuild else None
-    res.notes += plan_sheets(manifest, [c.id for c in cards], tokens, render.RENDER_VERSION, lang,
+    plan_notes = plan_sheets(manifest, [c.id for c in pool], tokens, render.RENDER_VERSION, lang,
                              opts.rebuild, rng)
+    for n in plan_notes:
+        if n.startswith("repacked"):
+            log(f"  {n}")
+    res.notes += plan_notes
     refresh_card_index(manifest, by_id)
     manifest.save()
     sheets = manifest.sheets
@@ -620,7 +703,7 @@ def build(opts: BuildOptions, tts=None, log=print) -> BuildResult:
             try:
                 for n, (kind, entry, path) in enumerate(todo, 1):
                     if kind == "sheet":
-                        name = f"{opts.name_prefix}wikigacha_sheet_{entry['hash'][:16]}.jpg"
+                        name = sheet_cloud_name(opts.name_prefix, entry['hash'])
                     else:
                         name = f"{opts.name_prefix}wikigacha_{kind}_{entry['hash'][:16]}.png"
                     # never resubmit: an earlier (interrupted) run may already have uploaded it
@@ -654,7 +737,7 @@ def build(opts: BuildOptions, tts=None, log=print) -> BuildResult:
 
     built = datetime.now().strftime("%Y-%m-%d %H:%M")
     state = {"v": 1, "built": built, "back": url_of(manifest.data["back"], assets["back"][0]),
-             "count": len(cards), "sheets": []}
+             "count": len(pool), "sheets": []}
     for s in sheets:
         state["sheets"].append({
             "url": url_of(s, sheet_path(s)), "w": SHEET_COLS, "h": SHEET_ROWS,
@@ -683,7 +766,7 @@ def build(opts: BuildOptions, tts=None, log=print) -> BuildResult:
 
     # 9. saved object file
     obj = make_object(opts.object_name, url_of(manifest.data["logo"], assets["logo"][0]), lua_src, state_json,
-                      object_description(len(cards), len(sheets), built, not opts.upload))
+                      object_description(len(pool), len(sheets), built, not opts.upload))
     fname = _safe_filename(opts.object_name)
     out_dir = Path(opts.saved_objects_dir) if opts.saved_objects_dir else default_saved_objects(tts)
     out = out_dir / f"{fname}.json"
@@ -708,7 +791,175 @@ def build(opts: BuildOptions, tts=None, log=print) -> BuildResult:
             from .ttscli import TTS
             tts = TTS()
         res.spawned_guid, res.replaced = spawn_object(tts, obj, log)
+
+    # 11. --prune-cloud: only after everything above worked (an exception skips this)
+    if opts.prune_cloud:
+        if not opts.upload:
+            res.notes.append("--prune-cloud: skipped (nothing was uploaded: --no-upload)")
+        elif opts.limit:
+            res.notes.append("--prune-cloud: skipped on a --limit test build")
+        elif not had_history:
+            msg = ("--prune-cloud: skipped: this cache had no readable record of earlier builds "
+                   f"({main_path.name} was missing or unreadable), so it can't tell which cloud sheets "
+                   "were its own; nothing was removed")
+            log(f"  warning: {msg[len('--prune-cloud: '):]}")
+            res.notes.append(msg)
+        else:
+            res.pruned, res.pruned_bytes = prune_cloud(tts, opts.cloud_folder, opts.name_prefix, manifest,
+                                                       cache, log)
+            if res.pruned and not opts.spawn:
+                log("  note: a Skinner from an earlier build (on the table or in a saved game) still uses the "
+                    "removed sheets. Replace it with the new one (build --spawn, or load the saved object), "
+                    "or decks you skin with it will show missing pictures.")
     return res
+
+
+# --------------------------------------------------------------------------- --prune-cloud
+def sheet_cloud_name(prefix: str, sheet_hash_: str) -> str:
+    """The cloud file name build() uploads a sheet as."""
+    return f"{prefix}wikigacha_sheet_{sheet_hash_[:16]}.jpg"
+
+
+def _sheet_name_re(prefix: str) -> re.Pattern:
+    return re.compile(re.escape(prefix) + r"wikigacha_sheet_[0-9a-f]{16}\.jpg")
+
+
+def referenced_files(manifests: list[dict], prefix: str) -> tuple[set[str], set[str]]:
+    """(cloud file names, URLs) that these manifests use: sheets, back and logo."""
+    names, urls = set(), set()
+    for d in manifests:
+        if not isinstance(d, dict):
+            continue
+        for s in d.get("sheets") or []:
+            if not isinstance(s, dict):
+                continue
+            if isinstance(s.get("hash"), str) and s["hash"]:
+                names.add(sheet_cloud_name(prefix, s["hash"]))
+            if isinstance(s.get("url"), str) and s["url"]:
+                urls.add(s["url"])
+        for k in ("back", "logo"):
+            e = d.get(k)
+            if isinstance(e, dict):
+                if isinstance(e.get("hash"), str) and e["hash"]:
+                    names.add(f"{prefix}wikigacha_{k}_{e['hash'][:16]}.png")
+                if isinstance(e.get("url"), str) and e["url"]:
+                    urls.add(e["url"])
+    return names, urls
+
+
+def select_prune(files, prefix: str, names: set[str], urls: set[str], history: set[str],
+                 folder: str | None = None) -> list[dict]:
+    """The cloud files --prune-cloud deletes: sheet files this tool made (exact name pattern,
+    with this build's --name-prefix), whose URL is in this cache's url_history (a sheet an
+    earlier build here baked, so the new Skinner's "known" list still restores decks skinned
+    with it), that no manifest uses, in `folder` (when the entry says), with an id and a
+    revision, and not still uploading. Everything else (wgmtg_*, wgp_*, back/logo, sheets of
+    another cache or computer, other files) is kept."""
+    pat = _sheet_name_re(prefix)
+    out = []
+    for f in files or []:
+        if not isinstance(f, dict):
+            continue
+        name = f.get("name")
+        if not isinstance(name, str) or not pat.fullmatch(name):
+            continue
+        url = f.get("url")
+        if not isinstance(url, str) or url not in history:
+            continue
+        if name in names or url in urls:
+            continue
+        if folder is not None and isinstance(f.get("folder"), str) \
+                and f["folder"].strip("/").lower() != folder.strip("/").lower():
+            continue
+        if not (isinstance(f.get("id"), str) and f["id"] and isinstance(f.get("revision"), str) and f["revision"]):
+            continue
+        if f.get("uploading"):
+            continue
+        out.append(f)
+    return out
+
+
+def _cache_manifests(cache: Path, current: Manifest) -> list[dict]:
+    """The current manifest plus every manifest file in the cache (other languages, --limit
+    copies, and the current one as saved on disk, in case another build saved it meanwhile):
+    a sheet any of them uses is never deleted. Raises BuildError if one can't be read (prune
+    is then skipped: never guess)."""
+    out = [current.data]
+    for p in sorted(Path(cache).glob("manifest*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise BuildError(f"could not read {p.name} ({e.__class__.__name__})") from None
+        if not isinstance(d, dict):
+            raise BuildError(f"{p.name} is not a WikiGacha manifest")
+        out.append(d)
+    return out
+
+
+def cloud_files(tts, folder: str) -> tuple[list[dict], bool]:
+    """Every file entry in `folder` (duplicate names included), and whether TTS says an upload
+    is in progress."""
+    files: list[dict] = []
+    uploading = False
+    offset = 0
+    while offset is not None:
+        res = tts.call("cloud.list", {"folder": folder, "offset": offset, "limit": 200}, 30) or {}
+        if not isinstance(res, dict):
+            raise ValueError("unexpected cloud.list answer")
+        uploading = uploading or bool(res.get("uploading"))
+        files += [f for f in res.get("files") or [] if isinstance(f, dict) and isinstance(f.get("name"), str)]
+        nxt = res.get("nextOffset")
+        offset = nxt if isinstance(nxt, int) and nxt > offset else None
+    return files, uploading
+
+
+def prune_cloud(tts, folder: str, prefix: str, manifest: Manifest, cache: Path, log=print) -> tuple[int, int]:
+    """Delete this collection's old sheet files from the cloud folder (see select_prune).
+    Returns (files deleted, bytes). A listing error skips pruning (never guesses)."""
+    try:
+        manifests = _cache_manifests(cache, manifest)
+    except BuildError as e:
+        log(f"  warning: {e}; old sheets were not removed")
+        return 0, 0
+    try:
+        files, uploading = cloud_files(tts, folder)
+    except (WGTTSError, AttributeError, TypeError, ValueError) as e:
+        log(f"  warning: could not list the cloud folder '{folder}' ({e}); old sheets were not removed")
+        return 0, 0
+    if uploading:
+        log(f"  warning: TTS is still uploading to the cloud; old sheets were not removed (run the build "
+            "with --prune-cloud again in a minute)")
+        return 0, 0
+    names, urls = referenced_files(manifests, prefix)
+    history = {u for u in manifest.data.get("url_history") or [] if isinstance(u, str)}
+    doomed = select_prune(files, prefix, names, urls, history, folder)
+    if not doomed:
+        log(f"No old sheets to remove from cloud folder '{folder}'.")
+        return 0, 0
+    deleted = size = 0
+    errors: list[str] = []
+    pl = ProgressLine(f"  removing old sheets from '{folder}'", len(doomed), "files")
+    try:
+        for n, f in enumerate(doomed, 1):
+            try:
+                tts.call("cloud.delete", {"id": f["id"], "revision": f["revision"], "confirm": True}, 60)
+                deleted += 1
+                try:
+                    size += int(f.get("size") or 0)
+                except (TypeError, ValueError):
+                    pass
+            except WGTTSError as e:
+                errors.append(f"  could not delete {f['name']}: {e}")
+            pl.update(n)
+    finally:
+        pl.close()
+    for e in errors[:3]:
+        log(e)
+    failed = len(errors)
+    log(f"Removed {deleted:,} old sheet{'s' if deleted != 1 else ''} ({size / 1e6:,.0f} MB) from cloud folder "
+        f"'{folder}'. Their links may keep working for a while."
+        + (f" {failed:,} could not be deleted; run the build with --prune-cloud again to retry." if failed else ""))
+    return deleted, size
 
 
 # --------------------------------------------------------------------------- MTG mode support
@@ -736,6 +987,24 @@ def write_collection_cache(cache: Path, lang: str, cards: list[CardView], raw: d
                                     "cards": out}, ensure_ascii=False, indent=0))
     platform_paths.chmod_private(path)   # a plaintext copy of the (encrypted) collection: owner only
     return path
+
+
+def tag_step(cache: Path, lang: str, log=None) -> None:
+    """`build`'s last step, when the Skinner is already saved and spawned: look up the Wikipedia
+    tags of the collection's new articles (color matching for Magic decks). Never fails the build:
+    offline, errors and Ctrl+C only leave articles for later. No request when nothing is new."""
+    from . import progress, wikitags
+    from .mtg.pipeline import lookup_tags_now, tag_targets
+    log = log or progress.log
+    if lang not in wikitags.LANGS:
+        log(f"Wikipedia tags: only available for English cards, so '{lang}' cards get no color matching.")
+        return
+    try:
+        lookup_tags_now(cache, *tag_targets([Path(cache) / f"collection_{lang}.json"]), log=log)
+    except KeyboardInterrupt:
+        log("Wikipedia tags: stopped; `wikigacha_tts.py tags update` looks up the rest.")
+    except Exception as e:  # noqa: BLE001 - the build itself is complete
+        log(f"Wikipedia tags: lookup failed ({e.__class__.__name__}: {e}). The build itself is fine.")
 
 
 def _lua_long(s: str) -> str:

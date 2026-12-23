@@ -68,6 +68,35 @@ Multiplayer (players use their own WikiGacha collection; needs the host's helper
   Player payload: {"v":1,"steam_id","name","lang","built","count","hash",
                    "sheets":[{url,w,h,cards:[{i,n,d}]}]}  (ASCII JSON)
 
+Card info (what article a skinned card shows, its tags and Magic color):
+  Chat, for the cards that player has selected (case and spaces don't matter; the command
+  itself is kept out of the chat and only that player sees the answer):
+    !wg tags   article, short description, tags, color and why   (needs the host's helper;
+               without it: title + Wikipedia address + a hint)
+    !wg link   the article's Wikipedia address                    (works without the helper)
+    !wg skin / !wg restore   the two buttons
+    !wg help   the list (also the answer to an unknown command)
+  "Card tags" in the right-click menu = !wg tags. With several Skinners on the table one of them
+  answers (the lowest GUID; see chatLeader). All other chat passes through untouched.
+  Hidden information stays hidden: nothing is said about a face-down card, or a card in another
+  player's hand or hidden zone; a deck only ever gives totals, never names, and a face-down deck
+  only the number of skinned cards (its colors would tell what is in it, or what was just drawn).
+  Only asked when the helper polls with info=true (one from before this feature doesn't know it).
+  wgApiPoll entry: info {id,color,action="info",steam_id,deck,total,distinct,cards={{id,title,n,lang}...}}
+    cards: at most 200 distinct articles (n = copies, lang = the Wikipedia it is on, "en"). More than that: an even sample, and
+    `distinct` / `total` are the real numbers of articles / cards. deck=true: a deck is part of the
+    selection, so the answer may only hold totals; the cards are then sorted by id (no deck order).
+    Answer with wgApiRequestDone({id, color, steam_id, messages}), as for a skin. Those
+    messages are plain text: [ ] become ( ) because article text could look like BBCode.
+  wgApiCardInfo({guids?, color, quiet})  -> {ok, deck, total, distinct, seen, ids={...},
+      cards={{id,title,n,url}...}, face_down, hidden, plain, unknown, other, down_decks, down_skinned,
+      messages={...}[, request]}
+    guids: default the colour's selection. quiet=true only returns the data; otherwise it also
+    does what !wg tags does for that colour. face_down / hidden / plain / unknown count what was
+    left out (face-down decks: down_decks, with down_skinned skinned cards in them): face-down cards, cards in someone else's hand or hidden zone, cards that aren't
+    skinned, skins whose article can't be told. For the host's tools, not for players: with
+    deck=true the caller must not show the list to anyone.
+
 Saved state (onSave / script_state):
   - no players and no extra known URLs: the baked JSON exactly as built (old format);
   - otherwise {"wgmp":1,"blen":<#base>,"base":<baked JSON, verbatim>,
@@ -84,6 +113,7 @@ local KNOWN_MTG = {}      -- set of MTG sheet URLs (baked + applied)
 local MTG_LIST = {}       -- the same, in order (persisted by onSave)
 local MTG_BAKED = 0       -- how many of MTG_LIST came from the baked state
 local LAST_POLL = nil     -- Time.time of the watcher's last wgApiPoll
+local POLL_INFO = false   -- that watcher answers info requests (!wg tags)
 local QUEUE = {}          -- pending watch requests
 local REQ_N = 0
 local TOKENS = {}         -- describe results: token -> JSON text
@@ -121,6 +151,8 @@ local PASS_MIN, PASS_MAX, URL_MAX = 8, 256, 512
 local MAX_IMPORTS = 4     -- imports queued or in flight, all players
 local SECRET_TTL = 1800   -- seconds an untaken passphrase may wait after the helper polled it
 local DIALOG_TTL = 600
+local INFO_MAX = 200      -- distinct articles in one info request
+local INFO_LINES = 5      -- cards listed by !wg link (and !wg tags without the helper)
 
 -- The fields that make up a card's look. Restore takes only these from the stored
 -- original; everything else (position, rotation, lock, tags, notes, script state,
@@ -635,8 +667,8 @@ local function rewind()
   end
 end
 
--- GUIDs of objects in any player's hand (those are skipped: respawning them would
--- drop them face up on the table).
+-- GUIDs of objects in any player's hand -> that player's colour (those are skipped:
+-- respawning them would drop them face up on the table).
 local function handGuids()
   local set = {}
   local ok, colors = pcall(function() return Player.getAvailableColors() end)
@@ -646,7 +678,7 @@ local function handGuids()
       local p = Player[c]
       local n = p.getHandCount() or 0
       for i = 1, n do
-        for _, o in ipairs(p.getHandObjects(i) or {}) do set[o.getGUID()] = true end
+        for _, o in ipairs(p.getHandObjects(i) or {}) do set[o.getGUID()] = c end
       end
     end)
   end
@@ -1623,6 +1655,8 @@ end
 -- a "Grey" seat) can stop an expiry pass halfway and leave a passphrase in memory.
 local MAGIC_DROPPED = "Magic skin request dropped: the host's helper isn't running."
 local MAGIC_STOPPED = "The host's helper stopped before finishing; nothing was changed. Try again."
+local INFO_DROPPED = "WikiGacha: no tags this time, the host's helper didn't answer. Try again in a moment; "
+  .. "!wg link works without it."
 local function expireRequests()
   local now = Time.time
   local msgs = {}     -- {sid, color, text}
@@ -1633,7 +1667,7 @@ local function expireRequests()
       SECRETS[q.id] = nil
       msgs[#msgs + 1] = { q.steam_id, q.color, T_OFFLINE_DROPPED }
     else
-      msgs[#msgs + 1] = { q.steam_id, q.color, MAGIC_DROPPED }
+      msgs[#msgs + 1] = { q.steam_id, q.color, q.action == "info" and INFO_DROPPED or MAGIC_DROPPED }
     end
   end
   QUEUE = keep
@@ -1673,7 +1707,9 @@ local function expireRequests()
     for _, id in ipairs(ids) do
       local f = INFLIGHT[id]
       INFLIGHT[id] = nil
-      if f then msgs[#msgs + 1] = { f.steam_id, f.color, MAGIC_STOPPED } end
+      if f then
+        msgs[#msgs + 1] = { f.steam_id, f.color, f.action == "info" and INFO_DROPPED or MAGIC_STOPPED }
+      end
     end
     ids = {}
     for id in pairs(IMPORT_INFLIGHT) do ids[#ids + 1] = id end
@@ -1907,6 +1943,331 @@ local function importStart(color)
   return { ok = true, started = true }
 end
 
+---------------------------------------------------------------- card info (!wg tags, !wg link)
+
+local noBB, collectInfo, cardInfo
+do   -- (a block of its own: a Lua script may only have 200 local names at the top level)
+
+-- Article text for a message: TTS reads [b], [ff0000], ... as BBCode.
+function noBB(s)
+  return (tostring(s or ""):gsub("%[", "("):gsub("%]", ")"))
+end
+
+local function oneLine(s)
+  s = (noBB(s):gsub("[%c%s]+", " "))
+  return (s:gsub("^ ", ""):gsub(" $", ""))
+end
+
+local function articleId(digits)
+  if digits == nil or #digits > 12 then return nil end
+  local id = tonumber(digits)
+  if id == nil or id < 1 then return nil end
+  return math.floor(id)
+end
+
+-- The credit line every skin's Description ends with -> id, host, title (title: Magic skins only).
+--   generic: Text: Wikipedia, CC BY-SA 4.0 <dot> en.wikipedia.org/?curid=<id>
+--   Magic:   Wikipedia: <title> <dot> CC BY-SA 4.0 <dot> en.wikipedia.org/?curid=<id>
+local function creditOf(s)
+  if type(s) ~= "table" then return nil end
+  local d = (tostring(s.Description or ""):gsub("%s+$", ""))
+  local last = d:match(".*\n(.*)$") or d
+  local host, id = last:match("CC BY%-SA 4%.0 .-([%w%-]+%.wikipedia%.org)/%?curid=(%d+)$")
+  id = articleId(id)
+  if id == nil then return nil end
+  return id, host, last:match("^Wikipedia: (.+) %S+ CC BY%-SA 4%.0 ")
+end
+
+-- The skinned state to talk about: the showing one, or the stored skin when the original is
+-- showing. nil: the card isn't skinned. A skin this Skinner doesn't know (made by another build
+-- or Skinner) is recognised by its credit line, on a card that has other states.
+local function skinOf(card)
+  local function ours(s) return isOurFace(s) or isMtgFace(s) or creditOf(s) ~= nil end
+  if type(card.States) ~= "table" or next(card.States) == nil then
+    return (isOurFace(card) or isMtgFace(card)) and card or nil
+  end
+  if ours(card) then return card end
+  local list, pos = orderedStates(card)
+  local half = #list / 2
+  if #list % 2 == 0 and pos > half and ours(list[pos - half]) then return list[pos - half] end
+  for _, s in ipairs(list) do if ours(s) then return s end end
+  return nil
+end
+
+-- FaceURL -> sheet, for the host's and every player's current sheets
+local function sheetIndex()
+  local idx = {}
+  for _, pl in pairs(PLAYERS) do
+    for _, s in ipairs(pl.sheets) do idx[s.url] = s end
+  end
+  for _, s in ipairs(SHEETS) do idx[s.url] = s end
+  return idx
+end
+
+-- {id, title, url} of a skinned state, or nil if its article can't be told.
+local function articleOf(s, idx)
+  local id, host, title = creditOf(s)
+  local e = cdGet(s.CustomDeck, keyOf(s))
+  local sheet = type(e) == "table" and idx[e.FaceURL] or nil
+  local wc = sheet and sheet.cards[(tonumber(s.CardID) or 0) % 100 + 1] or nil
+  if type(wc) == "table" and articleId(tostring(wc.i or ""):match("^%d+")) then
+    -- the sheet can't be edited in the game, the Description can
+    id = articleId(tostring(wc.i):match("^%d+"))
+    local _, h = creditOf({ Description = wc.d })
+    host, title = h or host, wc.n
+  end
+  if id == nil then
+    local d = tostring(s.Description or "")          -- (someone added text after the credit line)
+    id = articleId(d:match(".*curid=(%d+)"))
+    host = d:match("([%w%-]+%.wikipedia%.org)/%?curid=")
+  end
+  if id == nil then return nil end
+  title = oneLine(title or "")
+  if title == "" then title = oneLine(s.Nickname) end
+  if title == "" then title = "Article " .. string.format("%d", id) end
+  return { id = id, title = title,
+           url = "https://" .. (host or "en.wikipedia.org") .. "/?curid=" .. string.format("%d", id) }
+end
+
+-- Is this object in another player's hand, or in a hidden zone this player can't look into?
+local function hiddenFrom(obj, color, hands)
+  local owner = hands[obj.getGUID()]
+  if owner ~= nil and owner ~= color then return true end
+  local hidden = false
+  pcall(function()
+    for _, z in ipairs(obj.getZones() or {}) do
+      local t = z.type
+      if t == "Hand" or t == "Hidden" then
+        local who = nil
+        pcall(function() who = z.getValue() end)
+        if t == "Hidden" then
+          local reversed = true                      -- (unreadable zone: assume the worst)
+          pcall(function() reversed = z.getData().FogReverseHiding == true end)
+          if who ~= color or reversed then hidden = true end
+        elseif type(who) == "string" and who ~= "" and who ~= color then
+          hidden = true
+        end
+      end
+    end
+  end)
+  return hidden
+end
+
+-- What `color` may know about these objects. `cards`: distinct articles, `loose`: those of
+-- single cards (never from a deck).
+function collectInfo(objs, color)
+  local info = { cards = A(), loose = {}, deck = false, total = 0, distinct = 0, seen = 0, usable = 0,
+                 face_down = 0, hidden = 0, plain = 0, unknown = 0, other = 0,
+                 down_decks = 0, down_skinned = 0 }
+  local hands, idx, byId, looseId = handGuids(), sheetIndex(), {}, {}
+  for _, o in ipairs(objs) do
+    if o == nil or o == self or (o.type ~= "Deck" and o.type ~= "Card") then
+      info.other = info.other + 1
+    else
+      info.usable = info.usable + 1
+      local isDeck = o.type == "Deck"
+      if hiddenFrom(o, color, hands) then
+        info.hidden = info.hidden + 1
+      elseif not isDeck and o.is_face_down ~= false then
+        info.face_down = info.face_down + 1
+      else
+        local data = o.getData()
+        fillCardEntries(data)
+        local down = isDeck and o.is_face_down ~= false
+        if isDeck then info.deck = true end
+        if down then
+          info.down_decks = info.down_decks + 1
+          for _, c in ipairs((cardList(data))) do
+            if skinOf(c) then info.down_skinned = info.down_skinned + 1 end
+          end
+          data = nil
+        end
+        for _, c in ipairs(data and (cardList(data)) or {}) do
+          info.seen = info.seen + 1
+          local s = skinOf(c)
+          local a = s and articleOf(s, idx) or nil
+          if s == nil then info.plain = info.plain + 1
+          elseif a == nil then info.unknown = info.unknown + 1
+          else
+            info.total = info.total + 1
+            local e = byId[a.url]                    -- (an id means another article on another Wikipedia)
+            if e then e.n = e.n + 1
+            else
+              e = { id = a.id, title = a.title, url = a.url, n = 1 }
+              byId[a.url] = e
+              info.cards[#info.cards + 1] = e
+            end
+            if not isDeck and not looseId[a.url] then
+              looseId[a.url] = true
+              info.loose[#info.loose + 1] = e
+            end
+          end
+        end
+      end
+    end
+  end
+  info.distinct = #info.cards
+  if info.deck then table.sort(info.cards, function(a, b) return a.id < b.id end) end
+  if #info.cards > INFO_MAX then
+    local some = A()
+    for i = 0, INFO_MAX - 1 do some[i + 1] = info.cards[math.floor(i * info.distinct / INFO_MAX) + 1] end
+    info.cards = some
+  end
+  return info
+end
+
+-- "Title: address" lines for the single cards of a selection
+local function articleLines(info)
+  local lines = {}
+  for i = 1, math.min(#info.loose, INFO_LINES) do
+    lines[i] = info.loose[i].title .. "\n" .. info.loose[i].url
+  end
+  if #info.loose > INFO_LINES then
+    lines[#lines + 1] = "... and " .. (#info.loose - INFO_LINES) .. " more (select fewer cards to see them)."
+  end
+  return lines
+end
+
+-- What was left out and why, without saying anything about the cards themselves
+local function leftOutLines(info)
+  local lines = {}
+  if info.down_decks > 0 then
+    lines[#lines + 1] = "WikiGacha: " .. plural(info.down_skinned, "skinned card") .. " in the face down deck"
+      .. (info.down_decks == 1 and "" or "s") .. ". Turn it face up, or take a card out, to see more."
+  end
+  if info.face_down > 0 then
+    lines[#lines + 1] = plural(info.face_down, "face-down card") .. " left out: turn "
+      .. (info.face_down == 1 and "it" or "them") .. " face up first."
+  end
+  if info.hidden > 0 then
+    lines[#lines + 1] = "Left out: something in another player's hand or a hidden zone."
+  end
+  if info.unknown > 0 then
+    lines[#lines + 1] = plural(info.unknown, "skinned card") .. ": can't tell which article (description edited?)."
+  end
+  return lines
+end
+
+-- !wg tags / !wg link for these objects: tells `color` and returns the messages (and the id of
+-- the request queued for the host's helper, if any).
+function cardInfo(objs, color, what)
+  local info = collectInfo(objs, color)
+  local lines, request, tint = {}, nil, BLUE
+  local function add(list) for _, l in ipairs(list) do lines[#lines + 1] = l end end
+
+  if info.usable == 0 then
+    tint = ORANGE
+    lines[1] = "WikiGacha: no card selected. First select (highlight) a skinned card: drag a box around it on the "
+      .. "table, or Ctrl+click it, so it glows. Then type !wg " .. what .. " again."
+    if info.other > 0 then lines[2] = "(The selected objects aren't cards or decks.)" end
+  elseif info.total == 0 then
+    tint = ORANGE
+    if info.seen > info.unknown then
+      if info.deck then lines[1] = "WikiGacha: there are no skinned cards in that selection."
+      else
+        lines[1] = info.seen == 1 and "WikiGacha: that card isn't skinned." or "WikiGacha: those cards aren't skinned."
+      end
+    elseif info.down_decks == 0 then
+      lines[1] = "WikiGacha: nothing to show."
+    end
+    add(leftOutLines(info))
+  elseif what == "link" then
+    if #info.loose > 0 then add(articleLines(info)) end
+    if info.deck and info.down_decks == 0 then
+      lines[#lines + 1] = "WikiGacha: a deck's cards stay secret. Take a card out and select it to get its link."
+    end
+    add(leftOutLines(info))
+  elseif watcherOnline() and POLL_INFO then
+    local keep = {}                                  -- a newer question replaces an unanswered one
+    local sid = sidOf(color)
+    for _, q in ipairs(QUEUE) do
+      if not (q.action == "info" and q.color == color and q.steam_id == sid) then keep[#keep + 1] = q end
+    end
+    QUEUE = keep
+    local cards = A()
+    for i, c in ipairs(info.cards) do
+      cards[i] = { id = c.id, title = c.title, n = c.n, lang = c.url:match("^https://([%w%-]+)%.") }
+    end
+    request = newToken("q")
+    QUEUE[#QUEUE + 1] = { id = request, color = color, action = "info", t = Time.time, steam_id = sid,
+                          deck = info.deck, total = info.total, distinct = info.distinct, cards = cards }
+    if not info.deck and info.distinct == 1 then
+      lines[1] = "WikiGacha: looking up the tags of " .. info.loose[1].title .. "\u{2026}"
+    else
+      lines[1] = "WikiGacha: looking up the tags of " .. plural(info.total, "skinned card") .. "\u{2026}"
+    end
+    add(leftOutLines(info))
+  else
+    add(articleLines(info))
+    if info.deck then
+      lines[#lines + 1] = "WikiGacha: " .. info.total .. " of the " .. plural(info.seen, "selected card")
+        .. (info.total == 1 and " is" or " are") .. " skinned."
+    end
+    add(leftOutLines(info))
+    lines[#lines + 1] = watcherOnline()
+      and "Tags need a newer helper: the host has to restart \"wikigacha_tts.py watch\"."
+      or "Tags need the host's helper, and it isn't running. The host starts it with \"wikigacha_tts.py watch\"."
+  end
+  tell(color, table.concat(lines, "\n"), tint)
+  return info, lines, request
+end
+
+end
+
+---------------------------------------------------------------- chat commands
+
+wgChat = 1   -- (global on purpose) other Skinners read it with getVar: this one answers !wg
+
+do
+
+-- With several Skinners on the table every one of them sees a chat message; the one the
+-- helper can find (GM notes) with the lowest GUID answers. Older Skinners don't know !wg.
+local function chatLeader()
+  local function rank(o)
+    local ok, notes = pcall(function() return o.getGMNotes() end)
+    return ((ok and notes == "wikigacha-skinner") and "0" or "1") .. tostring(o.getGUID())
+  end
+  local mine = rank(self)
+  for _, o in ipairs(getAllObjects()) do
+    if o ~= self then
+      local ok, v = pcall(function() return o.getVar("wgChat") end)
+      if ok and v ~= nil and rank(o) < mine then return false end
+    end
+  end
+  return true
+end
+
+local CHAT_HELP = "WikiGacha commands. Select (highlight) cards first; only you see the answers.\n"
+  .. "!wg tags: the article on a skinned card, its tags and its Magic color\n"
+  .. "!wg link: the article's Wikipedia address\n"
+  .. "!wg skin: the same as Skin selected\n"
+  .. "!wg restore: the same as Restore selected\n"
+  .. "!wg help: this list"
+
+local function chatCommand(cmd, color)
+  if cmd == "tags" or cmd == "tag" then cardInfo(selectedOf(color), color, "tags")
+  elseif cmd == "link" or cmd == "links" then cardInfo(selectedOf(color), color, "link")
+  elseif cmd == "skin" then skinClick(color, true)
+  elseif cmd == "restore" then process(selectedOf(color), "restore", color, false, true)
+  else tell(color, CHAT_HELP, BLUE) end
+end
+
+-- TTS event. Returning false keeps the command out of the chat; nil lets a message through.
+function onChat(message, player)
+  if type(message) ~= "string" then return nil end
+  local first, rest = message:match("^%s*(%S+)%s*(%S*)")
+  if first == nil or first:lower() ~= "!wg" then return nil end
+  local color = nil
+  local ok = pcall(function()
+    color = player.color
+    if playerOf(color) and chatLeader() then chatCommand(rest:lower(), color) end
+  end)
+  if not ok then pcall(tell, color, "WikiGacha: that didn't work. Try again, or type !wg help.", ORANGE) end
+  return false
+end
+
+end
+
 ---------------------------------------------------------------- UI handlers
 
 function wgSkinClick(obj, player_color, alt_click)
@@ -2072,6 +2433,7 @@ function wgApiPoll(p)
   pcall(expireRequests)
   local now = Time.time
   LAST_POLL = now
+  POLL_INFO = p.info == true
   if type(p.active) == "table" then
     local act = {}
     for _, id in ipairs(p.active) do act[tostring(id)] = true end
@@ -2097,6 +2459,10 @@ function wgApiPoll(p)
       if SECRETS[q.id] then SECRETS[q.id].polled = now end
       out[#out + 1] = { id = q.id, color = q.color, action = "import", steam_id = q.steam_id,
                         steam_name = q.steam_name, steam_name_hex = hexOf(q.steam_name), url = q.url }
+    elseif q.action == "info" then
+      INFLIGHT[q.id] = { t = now, color = q.color, steam_id = q.steam_id, action = "info" }
+      out[#out + 1] = { id = q.id, color = q.color, action = "info", steam_id = q.steam_id or "",
+                        deck = q.deck, total = q.total, distinct = q.distinct, cards = q.cards }
     else
       INFLIGHT[q.id] = { t = now, color = q.color, steam_id = q.steam_id }
       out[#out + 1] = { id = q.id, color = q.color, guids = q.guids, action = q.action,
@@ -2117,7 +2483,9 @@ function wgApiRequestDone(p)
   local color = colorOfSid(sid, p.color)
   local n = 0
   for _, m in ipairs(type(p.messages) == "table" and p.messages or {}) do
-    if tell(color, tostring(m), { 0.95, 0.85, 0.4 }) then n = n + 1 end
+    m = tostring(m)
+    if f and f.action == "info" then m = noBB(m) end
+    if tell(color, m, { 0.95, 0.85, 0.4 }) then n = n + 1 end
   end
   return { ok = true, id = p.id, delivered = n > 0 }
 end
@@ -2131,6 +2499,21 @@ function wgApiAddKnown(p)
   for _, u in ipairs(type(p.urls) == "table" and p.urls or {}) do addKnownMtg(u) end
   if countKnownMtg() ~= before then persistKnownMtg() end
   return { ok = true, added = countKnownMtg() - before, mtg_known = countKnownMtg() }
+end
+
+-- {guids?, color, quiet}: which articles these skinned cards show (see the header).
+function wgApiCardInfo(p)
+  p = params(p)
+  local objs = type(p.guids) == "table" and guidsToObjects(p.guids) or selectedOf(p.color)
+  local info, lines, request
+  if p.quiet == true then info = collectInfo(objs, p.color)
+  else info, lines, request = cardInfo(objs, p.color, "tags") end
+  local ids = A()
+  for i, c in ipairs(info.cards) do ids[i] = c.id end
+  return { ok = true, deck = info.deck, total = info.total, distinct = info.distinct, seen = info.seen,
+           ids = ids, cards = info.cards, face_down = info.face_down, hidden = info.hidden, plain = info.plain,
+           down_decks = info.down_decks, down_skinned = info.down_skinned,
+           unknown = info.unknown, other = info.other, messages = A(lines or {}), request = request }
 end
 
 -- Test hook: pretend a watcher polled `age` seconds ago (nil = never).
@@ -2356,6 +2739,9 @@ local function makeUI()
   end)
   self.addContextMenuItem("Import my collection", function(player_color)
     importStart(player_color)
+  end)
+  self.addContextMenuItem("Card tags", function(player_color)
+    cardInfo(selectedOf(player_color), player_color, "tags")
   end)
 end
 

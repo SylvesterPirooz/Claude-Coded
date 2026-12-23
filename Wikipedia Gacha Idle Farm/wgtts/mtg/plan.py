@@ -20,6 +20,8 @@ Rules (SPEC_MTG.md "Agreed design"):
   * WG cards with art are preferred for faces that show art; name-only sub-names take no-art
     WG cards first so art-having ones are kept for faces that show them
   * if two different oracle_ids must share a WG name, "named <self>" clauses keep the real name
+  * with `affinities` (Wikipedia tags -> Magic colors) a card draws an article of its own color
+    when one is free, but a card with art always beats one without; without them it is random
   * tokens, emblems, art series, planes, schemes, vanguards, front cards, augment/host
     (model.UNSKINNABLE_LAYOUTS) and meld RESULTS are never skinned (skin None)
   * unidentified cards inside a Magic object are left untouched and reported; objects without
@@ -108,6 +110,8 @@ class Assignment:
     shared: bool = False                         # main WG name also used by another oracle_id
     protect_named: bool = False                  # "named <self>" clauses keep the real name
     copies: int = 0                              # skinned states using this oracle_id
+    match: str = ""                              # main: "exact" | "wider" | "random"; "" = colorless
+    back_match: str = ""                         # same for `back` ("" also when affinities are off)
 
 
 @dataclass
@@ -126,6 +130,10 @@ class PlanReport:
                    f"as {c.get('oracle_ids', 0)} distinct Magic card(s) -> {c.get('faces', 0)} unique face(s)")
         out.append(f"  WikiGacha cards used: {c.get('wg_used', 0)} of {c.get('collection', 0)} "
                    f"({c.get('collection_art', 0)} with art); names needed {c.get('names_needed', 0)}")
+        cm = c.get("color_match")
+        if cm:
+            out.append(f"  color match: {cm['exact']} exact theme, {cm['wider']} wider theme, "
+                       f"{cm['random']} random, {cm['colorless']} colorless")
         if c.get("scryfall_calls") is not None:
             out.append(f"  Scryfall requests: {c['scryfall_calls']}")
         by = {}
@@ -454,7 +462,8 @@ def _face_for_state(card: dict, ref: _StateRef, n_states: int) -> int:
 # =========================================================================== the planner
 def plan_request(objects: Iterable[ObjectDesc], collection, rng=None, *, scry=None,
                  render_version: Optional[str] = None, fuzzy: bool = True,
-                 protect_other_names: bool = True, log=None, skinned_urls=None) -> Plan:
+                 protect_other_names: bool = True, log=None, skinned_urls=None,
+                 affinities=None) -> Plan:
     """Plan one skin request.
 
     objects         list[model.ObjectDesc] as described by the Skinner (original states)
@@ -467,6 +476,9 @@ def plan_request(objects: Iterable[ObjectDesc], collection, rng=None, *, scry=No
     protect_other_names  pass other cards' names in the request to the self-ref renamer
     skinned_urls    MTG sheet URLs this PC made (url_history.json): a state still showing one
                     of them is a skin the Skinner did not recognise - never skin over it
+    affinities      {WG card id: object with .colors = {"W"|"U"|"B"|"R"|"G": score}}, where
+                    score.level is 2 (exact theme) or 1 (wider theme).  Cards missing from it
+                    have no color.  None or {} = no color matching (purely random)
     """
     objects = list(objects or [])
     rnd = _seed_rng(rng)
@@ -640,7 +652,7 @@ def plan_request(objects: Iterable[ObjectDesc], collection, rng=None, *, scry=No
         raise WGTTSError("the WikiGacha collection is empty: nothing to skin Magic cards with")
 
     # ---------------------------------------------------------------- 7. assign WG cards
-    assignments = _assign(units, coll, rnd)
+    assignments = _assign(units, coll, rnd, affinities)
     names_needed = sum(1 + (1 if a.back is not None else 0) + len(a.subs) for a in assignments.values())
 
     # display names (drop "(…)" disambiguators unless that makes two different WG cards collide)
@@ -733,6 +745,13 @@ def plan_request(objects: Iterable[ObjectDesc], collection, rng=None, *, scry=No
         "already_skinned_generic": already["generic"], "already_skinned_mtg": already["mtg"],
         "scryfall_calls": getattr(scry, "calls", 0) - calls0,
     }
+    if affinities:
+        cm = {"exact": 0, "wider": 0, "random": 0, "colorless": 0}
+        for a in assignments.values():
+            cm[a.match or "colorless"] += 1
+            if a.back is not None:
+                cm[a.back_match or "colorless"] += 1
+        report.counts["color_match"] = cm
     if assignments and len(coll) < names_needed:
         report.warnings.append(
             f"collection has {len(coll)} WikiGacha card(s) but {names_needed} names were needed: "
@@ -823,7 +842,181 @@ class _Pool:
         return w
 
 
-def _assign(units: dict, coll: list, rnd: random.Random) -> dict:
+_BASIC_COLORS = {"Plains": "W", "Island": "U", "Swamp": "B", "Mountain": "R", "Forest": "G"}
+_WUBRG = "WUBRG"
+_ADD_MANA = re.compile(r"\badds?\b([^.\n]*)", re.I)
+_ANY_COLOR = re.compile(r"\bany (?:one )?color\b|\bcombination of colors\b", re.I)
+
+
+def _colors_in(symbols) -> frozenset:
+    return frozenset(x for x in symbols or () if x in _WUBRG)
+
+
+def _mana_colors(text: str) -> frozenset:
+    """Colors of the {mana symbols} in a text, hybrid and Phyrexian ones included."""
+    return frozenset(ch for sym in re.findall(r"\{([^{}]*)\}", text or "")
+                     for ch in sym.split("/") if ch and ch in _WUBRG)
+
+
+def _face_colors(card: dict, face: dict) -> tuple:
+    """-> (Magic colors to match, is_basic_land) of a whole card (face is card) or one of its faces."""
+    main, _, sub = (face.get("type_line") or card.get("type_line") or "").split(" // ")[0].partition(" — ")
+    words = main.split()
+    if "Land" not in words:
+        return _colors_in(face.get("colors")) | _colors_in(face.get("color_indicator")), False
+    if "Basic" in words:
+        return frozenset(_BASIC_COLORS[w] for w in sub.split() if w in _BASIC_COLORS), True
+    if face is not card:                # Scryfall gives produced_mana for both faces together
+        added = " ".join(_ADD_MANA.findall(face.get("oracle_text") or ""))
+        own = frozenset(_WUBRG) if _ANY_COLOR.search(added) else _mana_colors(added)
+        if own:
+            return own, False
+    return _colors_in(card.get("produced_mana")) or _colors_in(card.get("color_identity")), False
+
+
+def _main_colors(unit: dict) -> tuple:
+    c = unit["card"]
+    if unit["face"] is not None:        # one side of a reversible card
+        return _face_colors(c, unit["face"])
+    if sfmod.is_two_image(c):
+        return _face_colors(c, sfmod.faces(c)[0])
+    cols, basic = _face_colors(c, c)
+    if not cols and "colors" not in c:
+        cols = frozenset().union(*(_colors_in(f.get("colors")) for f in sfmod.faces(c)))
+    return cols, basic
+
+
+def _sub_colors(unit: dict, idx: int) -> frozenset:
+    """A split half / adventure: the colors of its own mana cost; flip bottoms have none: the card's."""
+    fl = unit["card"].get("card_faces") or []       # raw: faces() fills in the whole card's colors
+    f = fl[idx] if idx < len(fl) else {}
+    if f.get("mana_cost"):
+        return _colors_in(f.get("colors")) | _mana_colors(f["mana_cost"])
+    return _colors_in(f.get("colors")) or _main_colors(unit)[0]
+
+
+class _ThemePool:
+    """Like _Pool, but draws by Magic color.  A whole batch of draws is served step by step (every
+    exact match first, then the wider ones, ...), so no card uses up an article whose color another
+    card of the batch could still match."""
+    STEPS = ("exact", "wider", "neutral", "other")
+
+    def __init__(self, coll: list, rnd: random.Random, affinities):
+        self.order = list(coll)
+        rnd.shuffle(self.order)
+        self.uses = [0] * len(self.order)
+        self.levels: list = []          # per article {color: 2 exact | 1 wider}
+        self.queues: dict = {}          # (has art, step, color or "") -> [positions], next one last
+        for i, w in enumerate(self.order):
+            colors = getattr(affinities.get(w.id), "colors", None) or {}
+            lv = {c: (2 if s.level >= 2 else 1) for c, s in colors.items() if c in _WUBRG and s.level >= 1}
+            self.levels.append(lv)
+            art = bool(w.art_path)
+            for c, n in lv.items():
+                self.queues.setdefault((art, "exact" if n == 2 else "wider", c), []).append(i)
+            self.queues.setdefault((art, "other" if lv else "neutral", ""), []).append(i)
+        for q in self.queues.values():
+            q.reverse()
+
+    def _level(self, i: int, target: frozenset) -> int:
+        return max((n for c, n in self.levels[i].items() if c in target), default=0)
+
+    def _unused(self, art: bool, step: str, target: frozenset) -> Optional[int]:
+        """A random unused article for this step.  "other" needs no color check: a card only gets
+        there once every article of its own colors (with the same art-ness) is taken."""
+        best = None
+        for c in (sorted(target) if step in ("exact", "wider") else ("",)):
+            q = self.queues.get((art, step, c)) or []
+            while q and self.uses[q[-1]]:
+                q.pop()
+            if q and (best is None or q[-1] < best[-1]):
+                best = q
+        return best.pop() if best else None
+
+    def _reuse(self, prefer_art: bool, target: frozenset, exclude: set) -> int:
+        cands = [i for i, w in enumerate(self.order) if w.id not in exclude] or range(len(self.order))
+
+        def cost(i):
+            lv = self._level(i, target)
+            return (self.uses[i], bool(self.order[i].art_path) != prefer_art,
+                    2 - lv if lv else (3 if self.levels[i] else 2), i)
+        return min(cands, key=cost)
+
+    def draw(self, wants: list, prefer_art: bool) -> list:
+        """wants: [(colors, taken)] in priority order; `taken` is the set of article ids the Magic
+        card already uses (updated here).  -> [(WGCard, "exact"|"wider"|"random"|"")]"""
+        got: list = [None] * len(wants)
+        left = list(range(len(wants)))
+        for art in (prefer_art, not prefer_art):
+            for step in self.STEPS:
+                rest = []
+                for n in left:
+                    i = self._unused(art, step, wants[n][0])
+                    if i is None:
+                        rest.append(n)
+                    else:
+                        got[n] = self._use(i, *wants[n])
+                left = rest
+        for n in left:                  # every article is used: share, least used first
+            got[n] = self._use(self._reuse(prefer_art, *wants[n]), *wants[n])
+        return got
+
+    def _use(self, i: int, target: frozenset, taken: set) -> tuple:
+        self.uses[i] += 1
+        taken.add(self.order[i].id)
+        return self.order[i], ("random", "wider", "exact")[self._level(i, target)] if target else ""
+
+
+def _assign_by_color(units: dict, coll: list, rnd: random.Random, affinities) -> dict:
+    """_assign with color matching: basic lands choose first, then single-color cards, then
+    multicolor ones (fewest colors first), then colorless ones; random order within each group."""
+    pool = _ThemePool(coll, rnd, affinities)
+    uids = list(units)
+    rnd.shuffle(uids)
+    taken: dict = {uid: set() for uid in units}
+
+    def rank(colors, basic=False):
+        return 0 if basic and colors else len(colors) or 9
+
+    def draw(wants, prefer_art):        # wants: [(rank, uid, colors)]
+        wants.sort(key=lambda w: w[0])
+        res = pool.draw([(cols, taken[uid]) for _, uid, cols in wants], prefer_art)
+        return [(uid, wg, match) for (_, uid, _), (wg, match) in zip(wants, res)]
+
+    # 1) mains, 2) DFC backs (both show art), 3) name-only sub-names
+    wants = []
+    for uid in uids:
+        cols, basic = _main_colors(units[uid])
+        wants.append((rank(cols, basic), uid, cols))
+    mains = {uid: (wg, match) for uid, wg, match in draw(wants, True)}
+    out = {uid: _new_assignment(uid, u, *mains[uid]) for uid, u in units.items()}
+    wants = []
+    for uid in uids:
+        if _roles_for(units[uid])[0]:
+            fl = sfmod.faces(units[uid]["card"])
+            cols, basic = _face_colors(units[uid]["card"], fl[min(1, len(fl) - 1)])
+            wants.append((rank(cols, basic), uid, cols))
+    for uid, wg, match in draw(wants, True):
+        out[uid].back, out[uid].back_match = wg, match
+    # one round per sub-name position, so the names stay in the order of the card's parts
+    for k in range(max((_roles_for(u)[1] for u in units.values()), default=0)):
+        wants = []
+        for uid in uids:
+            if _roles_for(units[uid])[1] > k:
+                cols = _sub_colors(units[uid], k + 1)
+                wants.append((rank(cols), uid, cols))
+        for uid, wg, _ in draw(wants, False):
+            out[uid].subs.append(wg)
+    return out
+
+
+def _new_assignment(uid: str, u: dict, main: WGCard, match: str = "") -> Assignment:
+    c, face = u["card"], u["face"]
+    nm = (face or c).get("name") or c.get("name") or ""
+    return Assignment(oracle_id=uid, oracle_name=nm, layout=u["layout"], main=main, match=match)
+
+
+def _assign(units: dict, coll: list, rnd: random.Random, affinities=None) -> dict:
     out: dict = {}
     if not units:
         return out
@@ -832,13 +1025,12 @@ def _assign(units: dict, coll: list, rnd: random.Random) -> dict:
     # watch requests) don't get the same WikiGacha names.
     units = {k: units[k] for k in sorted(units)}
     salt = hashlib.sha256((str(rnd.getrandbits(64)) + "\n" + "\n".join(units)).encode()).hexdigest()
+    if affinities:
+        return _assign_by_color(units, coll, random.Random(salt), affinities)
     pool = _Pool(coll, random.Random(salt))
     # 1) mains: one per oracle_id, distinct while possible, art first
     for uid, u in units.items():
-        c, face = u["card"], u["face"]
-        nm = (face or c).get("name") or c.get("name") or ""
-        out[uid] = Assignment(oracle_id=uid, oracle_name=nm, layout=u["layout"],
-                              main=pool.take(True, set()))
+        out[uid] = _new_assignment(uid, u, pool.take(True, set()))
     # 2) DFC backs (show art), 3) name-only sub-names (no art needed)
     for uid, u in units.items():
         needs_back, _ = _roles_for(u)

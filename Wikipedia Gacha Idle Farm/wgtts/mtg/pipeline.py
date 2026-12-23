@@ -12,6 +12,11 @@ Entry points:
     run_skin(tts, guids=None, color=None, opts=PipelineOptions(), log=print) -> SkinResult
     watch(tts, opts, log=print)        # helper loop for the in-game "Skin selected" button
     load_collection(opts, log) -> (lang, list[WGCard])
+    lookup_tags_now(cache, titles, first)   # Wikipedia tags (wgtts.wikitags) in the foreground: build, `tags update`
+
+Colors: Magic cards prefer articles that suit their color (wgtts.wikitags, from tags saved on this
+computer). Skinning and `!wg tags` answers only read that record; the network is used by
+lookup_tags_now() and by watch's TagWorker thread, one of them at a time (a lock file).
 
 Cache layout (CACHE_DIR/mtg/):
     faces/<face id>.png       rendered faces (face id = sha1(FacePlan.key, art digest, RENDER_VERSION))
@@ -72,6 +77,7 @@ class PipelineOptions:
     name_prefix: str = ""              # cloud file name prefix (tests: "zz_wgtest_")
     cache_dir: Path = CACHE_DIR
     workers: int = 0                   # render processes (0 = auto)
+    match_colors: bool = True          # articles that suit a Magic card's color first (False: --random)
 
 
 @dataclass
@@ -286,22 +292,373 @@ def fetch_pending_art(faces: list[FacePlan], cache: Path, lang: str, log=print) 
             fp.art_path = str(p) if p else None
 
 
-def load_collection(opts: PipelineOptions, log=print) -> tuple[str, list[WGCard]]:
+def collection_file(opts: PipelineOptions) -> Path | None:
+    """The host's collection file for these options, or None (no `build` yet)."""
     if opts.collection:
         p = Path(opts.collection).expanduser()
         if not p.is_file():
             raise PipelineError(f"Collection file not found: {p}")
-        return read_collection_file(p)
+        return p
     cache = Path(opts.cache_dir)
     if opts.lang:
         p = cache / f"collection_{opts.lang}.json"
-        if p.is_file():
-            return read_collection_file(p)
-    else:
-        cands = sorted(cache.glob("collection_*.json"), key=lambda f: f.stat().st_mtime, reverse=True)
-        if cands:
-            return read_collection_file(cands[0])
-    return collection_from_backup(cache, opts.lang, log, opts.backup)
+        return p if p.is_file() else None
+    return max(cache.glob("collection_*.json"), key=lambda f: f.stat().st_mtime, default=None)
+
+
+def load_collection(opts: PipelineOptions, log=print) -> tuple[str, list[WGCard]]:
+    p = collection_file(opts)
+    if p is not None:
+        return read_collection_file(p)
+    return collection_from_backup(Path(opts.cache_dir), opts.lang, log, opts.backup)
+
+
+# --------------------------------------------------------------------------- Wikipedia tags
+INFO_TAGS = 12                   # tags named in one in-game answer
+TAGS_BUSY = "another window is already looking up Wikipedia tags"
+_TAGS: dict[Path, tuple] = {}    # record path -> (stamp, record, affinities)
+_SCANS: dict[Path, tuple] = {}   # collection path -> (stamp, (lang, {id: title}, [ids with art]))
+_HINTED: set = set()             # (cache, lang) whose missing tags were mentioned already
+
+
+def _file_stamp(path: Path):
+    try:
+        st = Path(path).stat()
+        return st.st_mtime_ns, st.st_size, st.st_ino
+    except OSError:
+        return None
+
+
+def load_tags(cache: Path, lang: str) -> tuple[dict, dict]:
+    """({article id: record entry}, {article id: Affinity}) from the saved tags; read again only
+    when the file changed. Never uses the network."""
+    from .. import wikitags
+    if lang not in wikitags.LANGS:
+        return {}, {}
+    path = wikitags.record_path(cache, lang)
+    stamp = _file_stamp(path)
+    if stamp is None:
+        return {}, {}
+    got = _TAGS.get(path)
+    if got is None or got[0] != stamp:
+        try:
+            rec = wikitags.read_record(cache, lang)
+        except OSError:             # in use for a moment (Windows): what we had, and read it next time
+            return got[1:] if got else ({}, {})
+        got = _TAGS[path] = (stamp, rec, {cid: wikitags.classify(e) for cid, e in rec.items()})
+    return got[1], got[2]
+
+
+def scan_collection(path: Path) -> tuple[str, dict[int, str], list[int]]:
+    """(lang, {id: title}, [ids with art]) of a collection file; ("", {}, []) if unreadable."""
+    path = Path(path)
+    stamp = _file_stamp(path)
+    if stamp is None:
+        return "", {}, []
+    got = _SCANS.get(path)
+    if got is None or got[0] != stamp:
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+        except OSError:             # in use for a moment (Windows): don't remember it as empty
+            return "", {}, []
+        except ValueError:
+            d = {}
+        d = d if isinstance(d, dict) else {}
+        titles, art = {}, []
+        for c in _as_list(d.get("cards")):
+            cid = _int(c.get("id")) if isinstance(c, dict) else 0
+            if cid > 0 and cid not in titles:
+                titles[cid] = str(c.get("title") or "")
+                if c.get("art") and not c.get("masked"):
+                    art.append(cid)
+        got = _SCANS[path] = (stamp, (str(d.get("lang") or "en"), titles, art))
+    return got[1]
+
+
+def tag_sources(opts: PipelineOptions) -> list[Path]:
+    """The collection files whose articles need tags: the host's, then every saved player's."""
+    from ..players import collection_files
+    try:
+        host = collection_file(opts)
+    except PipelineError:
+        host = None
+    return ([host] if host else []) + collection_files(opts.cache_dir)
+
+
+def tag_targets(files: list[Path]) -> tuple[dict[int, str], list[int]]:
+    """({id: title}, [ids with art]) of the English collections among `files`."""
+    from .. import wikitags
+    titles: dict[int, str] = {}
+    first: list[int] = []
+    for f in files:
+        lang, t, art = scan_collection(f)
+        if lang in wikitags.LANGS:
+            titles = {**t, **titles}
+            first += art
+    return titles, first
+
+
+def tag_eta(n: int) -> str:
+    """How long looking up `n` articles takes (50 per request, about 6 s each)."""
+    from .. import wikitags
+    s = -(-n // wikitags.BATCH) * (wikitags.PACE + 1)
+    return "less than a minute" if s < 55 else f"about {max(1, round(s / 60))} min"
+
+
+def lookup_tags(cache: Path, titles: dict[int, str], first=(), **kw):
+    """wikitags.update_tags, by one process at a time (two would ask Wikipedia for the same
+    articles twice): the other one gets error == TAGS_BUSY at once."""
+    from .. import wikitags
+    lock = Path(cache) / "wiki_tags_lookup"
+    try:
+        with platform_paths.file_lock(lock, timeout=0):
+            return wikitags.update_tags(cache, "en", titles, first=first, **kw)
+    except platform_paths.LockTimeout:
+        return wikitags.TagUpdate(error=TAGS_BUSY, remaining=len(titles))
+    except OSError as e:
+        return wikitags.TagUpdate(error=f"could not write in {cache}: {e}", remaining=len(titles))
+
+
+def lookup_tags_now(cache: Path, titles: dict[int, str], first=(), log=None, refetch: bool = False):
+    """Foreground lookup with a progress line (`build`'s last step, `tags update`). Ctrl+C and
+    failures only end it early (result.stopped / result.error); what was fetched is saved."""
+    from .. import progress, wikitags
+    log = log or progress.log
+    have = wikitags.load_record(cache, "en")
+    n = len(titles) if refetch else sum(1 for i in titles if i not in have)
+    if not n:
+        log(f"Wikipedia tags: all {len(titles):,} articles were looked up before; nothing to ask.")
+        return wikitags.TagUpdate(already=len(titles))
+    log(f"Looking up the Wikipedia tags of {n:,} article(s) for color matching, once: {tag_eta(n)}.")
+    log("  Ctrl+C is safe: what was looked up is kept" + ("." if refetch else ", and the next run goes on from there."))
+    pl = progress.ProgressLine("  Wikipedia tags", n, "articles")
+    done = 0
+
+    def tick(d, total):
+        nonlocal done
+        done = d
+        pl.update(d, total=total)
+
+    try:
+        up = lookup_tags(cache, titles, first, log=log, progress=tick, refetch=refetch)
+    except KeyboardInterrupt:
+        up = wikitags.TagUpdate(fetched=done, remaining=n - done, stopped=True)
+    finally:
+        pl.close()
+    if up.error == TAGS_BUSY and refetch:
+        log("Wikipedia tags: another window (`watch`?) is looking up new articles right now, so nothing was refreshed. "
+            "Run this again when it is done.")
+        return up
+    if up.error == TAGS_BUSY:
+        log("Wikipedia tags: another window (`watch`?) is already looking them up; leaving it to that one.")
+        return up
+    gone = f" ({up.gone:,} no longer exist)" if up.gone else ""
+    log(f"Wikipedia tags: {up.fetched + up.gone:,} article(s) looked up{gone}"
+        + (f" in {up.requests} request(s)." if up.requests else "."))
+    if up.error:
+        log(f"  Ended early: {up.error}.")
+    if up.remaining and not refetch:
+        log(f"  {up.remaining:,} left: `wikigacha_tts.py tags update` goes on from there (`watch` and the next "
+            "`build` do too).")
+    return up
+
+
+def _tag_hint(lang: str, wg: list[WGCard], record: dict) -> str | None:
+    from .. import wikitags
+    if lang not in wikitags.LANGS:
+        return f"Color matching needs English articles; '{lang}' cards are picked at random."
+    n = sum(1 for w in wg if w.id not in record)
+    if not n:
+        return None
+    if n == len(wg):
+        return ("No Wikipedia tags yet, so articles are picked at random. `wikigacha_tts.py tags update` looks "
+                "them up once (`watch` does it by itself).")
+    return (f"{n:,} of {len(wg):,} articles have no Wikipedia tags yet and count as having no color "
+            "(`wikigacha_tts.py tags update`).")
+
+
+def _info_cards(q: dict) -> list[tuple[int, str, str]]:
+    """[(id, title, Wikipedia language)] of an info request or a wgApiCardInfo result."""
+    out = []
+    for c in _as_list(q.get("cards")):
+        cid = _int(c.get("id")) if isinstance(c, dict) else 0
+        if cid > 0:
+            m = re.match(r"https://([\w-]+)\.wikipedia\.org/", str(c.get("url") or ""))
+            out.append((cid, str(c.get("title") or ""), str(c.get("lang") or (m and m.group(1)) or "en")))
+    return out
+
+
+def article_lines(cache: Path, cid: int, title: str, lang: str, looking_up: bool = False,
+                  max_tags: int | None = INFO_TAGS) -> list[str]:
+    """One article: title, description, tags, color and why. Only reads the record."""
+    from .. import wikitags
+    if lang not in wikitags.LANGS:
+        return [title or f"Article {cid}", "Tags are only available for English Wikipedia articles."]
+    record, affinities = load_tags(cache, lang)
+    e = record.get(cid)
+    if e is None:
+        return [title or f"Article {cid}", "Its tags aren't looked up yet. " + _when(looking_up)]
+    tags = e["p"]
+    if max_tags and len(tags) > max_tags + 1:
+        e = {**e, "p": tags[:max_tags] + [f"and {len(tags) - max_tags} more"]}
+    return wikitags.describe_card(e, affinities.get(cid))
+
+
+def _when(looking_up: bool) -> str:
+    return ("The host's helper is looking up articles now; try again in a few minutes." if looking_up else
+            "The host can look them up with \"wikigacha_tts.py tags update\".")
+
+
+def info_lines(q: dict, cache: Path, looking_up: bool = False, titles=None) -> list[str]:
+    """The answer to `!wg tags` (q: an info request, or a wgApiCardInfo result): one article in
+    detail, anything else (always for a deck) as counts without names. At most 8 lines, no network.
+    titles(id, lang) -> the title in the helper's own collections, for articles without tags."""
+    from .. import wikitags
+    cards = _info_cards(q)
+    if not cards:
+        return ["WikiGacha: no skinned cards in that selection."]
+    distinct = max(_int(q.get("distinct")), len(cards))
+    total = max(_int(q.get("total")), distinct)
+    if not q.get("deck") and distinct == 1:
+        cid, title, lang = cards[0]
+        own = titles(cid, lang) if titles else ""
+        return [ln[:400] for ln in article_lines(cache, cid, own or title, lang, looking_up)]
+    exact, wider = dict.fromkeys(wikitags.COLORS, 0), dict.fromkeys(wikitags.COLORS, 0)
+    people = none = missing = foreign = 0
+    for cid, _, lang in cards:
+        if lang not in wikitags.LANGS:
+            foreign += 1
+            continue
+        a = load_tags(cache, lang)[1].get(cid)
+        if a is None:
+            missing += 1
+        elif a.people:
+            people += 1
+        elif not a.colors:
+            none += 1
+        else:
+            for c, score in a.colors.items():
+                (exact if score.level >= wikitags.EXACT else wider)[c] += 1
+    out = [f"WikiGacha: {total:,} skinned card{'s' if total != 1 else ''}, {distinct:,} different "
+           f"article{'s' if distinct != 1 else ''}."
+           + (f" Counted on {len(cards)} of them:" if distinct > len(cards) else "")]
+    for c in wikitags.COLORS:
+        if exact[c] or wider[c]:
+            parts = [f"{n} {word}" for n, word in ((exact[c], "exact"), (wider[c], "wider")) if n]
+            out.append(f"{wikitags.COLOR_NAMES[c].capitalize()}: {', '.join(parts)}")
+    rest = [f"{n} {word}" for n, word in ((none, "without a color"), (people, "about people"),
+                                         (foreign, "not in English (no tags)")) if n]
+    if rest:
+        out.append("Others: " + ", ".join(rest))
+    if missing:
+        out.append(f"{missing} not looked up yet. " + _when(looking_up))
+    return out
+
+
+class TagWorker:
+    """watch's one background thread that looks up missing articles of the host's and the saved
+    players' collections. It notices changed collection files (a build, a player import) by
+    itself, never touches TTS, and is a daemon: it holds up neither requests nor Ctrl+C."""
+
+    CHECK = 5.0                      # seconds between looks at the collection files
+    RETRY, RETRY_MAX = 600.0, 3600.0
+    BUSY_RETRY = 60.0
+
+    def __init__(self, opts: PipelineOptions, log):
+        self.opts, self.log = opts, log
+        self.active = False          # looking up right now
+        self._stop = threading.Event()
+        self._said: set[str] = set()
+        self._stamp = None           # state of the collection files this round works on
+        self._next_check = 0.0
+        self._moved = False
+        self._t = threading.Thread(target=self._run, name="wg-tags", daemon=True)
+        self._t.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _say(self, msg: str) -> None:
+        key = re.sub(r"\d+", "#", msg)         # each kind of trouble once per helper run
+        if key not in self._said and not self._stop.is_set():
+            self._said.add(key)
+            self.log(msg)
+
+    def _files(self):
+        return tuple((str(f), _file_stamp(f)) for f in tag_sources(self.opts))
+
+    def _interrupted(self) -> bool:
+        """update_tags' stop check: shutting down, or a collection changed (start over with it)."""
+        if self._stop.is_set():
+            return True
+        if time.monotonic() >= self._next_check:
+            self._next_check = time.monotonic() + self.CHECK
+            self._moved = self._files() != self._stamp
+        return self._moved
+
+    def _run(self) -> None:
+        due, delay, first = 0.0, self.RETRY, True
+        while not self._stop.wait(0.0 if first else self.CHECK):
+            first = False
+            up = None
+            try:
+                files = self._files()
+                if files == self._stamp and time.monotonic() < due:
+                    continue
+                self._stamp, self._moved = files, False
+                self._next_check = time.monotonic() + self.CHECK
+                up = self._round([Path(f) for f, _ in files])
+                error = up.error if up is not None else None
+            except Exception as e:  # noqa: BLE001 - color tags are a nicety: never disturb the helper
+                error = f"unexpected {e.__class__.__name__}: {e}"
+            finally:
+                self.active = False
+            if error is None and up is not None and up.stopped:
+                due = 0.0                                   # a collection changed (or seemed to): start over
+            elif error is None:
+                due, delay = float("inf"), self.RETRY       # until a collection changes
+                if any(_file_stamp(Path(f)) and not scan_collection(Path(f))[0] for f, _ in files):
+                    due = time.monotonic() + self.BUSY_RETRY        # one couldn't be read just now
+            elif error == TAGS_BUSY:
+                due = time.monotonic() + self.BUSY_RETRY
+            else:
+                self._say(f"Wikipedia tags: {error}. Trying again later; skinning works without them.")
+                # (a changed collection starts a round before `due`; update_tags itself then keeps Wikipedia's wait)
+                due = time.monotonic() + max(delay, up.retry_after if up is not None else 0.0)
+                delay = min(delay * 2, self.RETRY_MAX)
+
+    def _round(self, files: list[Path]):
+        from .. import wikitags
+        titles, art = tag_targets(files)
+        have = wikitags.load_record(self.opts.cache_dir, "en")
+        n = sum(1 for i in titles if i not in have)
+        if not n:
+            return None
+        pl = ProgressLine("Wikipedia tags", n, "articles")
+
+        def tick(done, total):
+            # an import's or a skin's own progress line goes first
+            if pl.console.owner in (None, pl) and not self._stop.is_set():
+                pl.update(done, total=total)
+
+        def log(msg):
+            self._say(str(msg).strip())
+
+        def started(done, total):
+            nonlocal progress
+            progress = tick
+            self.log(f"Wikipedia tags: looking up {total:,} new article(s) in the background ({tag_eta(total)}).")
+            tick(done, total)
+        progress = started
+        self.active = True
+        try:
+            up = lookup_tags(self.opts.cache_dir, titles, art, log=log, stop=self._interrupted,
+                             progress=lambda d, t: progress(d, t))
+        finally:
+            pl.close()
+        if up.fetched + up.gone and not self._stop.is_set() and not up.remaining:
+            self.log(f"Wikipedia tags: {up.fetched + up.gone:,} article(s) looked up; color matching uses them now.")
+        return up
 
 
 # --------------------------------------------------------------------------- describe parsing
@@ -374,7 +731,7 @@ local reqs, n, skinners = {}, 0, {}
 for _, o in ipairs(getAllObjects()) do
   local ok, notes = pcall(function() return o.getGMNotes() end)
   if ok and notes == "%s" and (only == nil or o.getGUID() == only) then
-    local ok2, r = pcall(function() return o.call("wgApiPoll", {active = active}) end)
+    local ok2, r = pcall(function() return o.call("wgApiPoll", {active = active, info = true}) end)
     if ok2 and type(r) == "table" then
       n = n + 1
       for _, q in ipairs(r) do q.skinner = o.getGUID(); reqs[#reqs + 1] = q end
@@ -1089,6 +1446,8 @@ def run_skin(tts, guids: list[str] | None = None, color: str | None = None, opts
             # Scryfall cache lives under opts.cache_dir (so --cache-dir test runs are isolated)
             from .scryfall import Scryfall
             kw["scry"] = Scryfall(cache_dir=Path(opts.cache_dir) / "scryfall", log=log)
+        if "affinities" in params and opts.match_colors:
+            record, kw["affinities"] = load_tags(opts.cache_dir, lang)
     except (TypeError, ValueError):
         pass
     plan = planner.plan_request(objs, wg, random.Random(seed), **kw)
@@ -1098,6 +1457,11 @@ def run_skin(tts, guids: list[str] | None = None, color: str | None = None, opts
     log(f"Planned {len(faces)} unique face(s) with {len(wg)} WikiGacha cards ({_fmt_t(res.timings['plan'])})")
     for ln in rep:
         log(f"  {ln}")
+    if "affinities" in kw and applies and (str(opts.cache_dir), lang) not in _HINTED:
+        hint = _tag_hint(lang, wg, record)
+        if hint:
+            _HINTED.add((str(opts.cache_dir), lang))
+            log(f"  {hint}")
 
     # which objects go to the generic skin: objects the planner found no Magic card in
     applied_guids = {a.guid for a in applies if any(s is not None for c in a.cards for s in c.skins)}
@@ -1206,7 +1570,7 @@ STOPPED_TEXT = "The Magic helper was stopped; nothing was changed. Start it agai
 
 
 def watch(tts, opts: PipelineOptions | None = None, log=None, planner=None, renderer=None,
-          max_requests: int | None = None, sleep=time.sleep, *, players=None) -> int:
+          max_requests: int | None = None, sleep=time.sleep, *, players=None, tag_lookup: bool = False) -> int:
     """Poll the Skinner(s) every ~1 s and process skin requests from the in-game button, one at a
     time. Survives TTS restarts / table reloads (backs off). Ctrl+C stops it (KeyboardInterrupt
     propagates to the caller). Returns the number of skin requests handled.
@@ -1214,7 +1578,11 @@ def watch(tts, opts: PipelineOptions | None = None, log=None, planner=None, rend
     players: a wgtts.players.PlayerOptions to also serve "Import my collection" (imports run in a
     background worker, so Magic requests are never blocked) and to re-attach every saved player
     to the Skinner(s) (at start, when a new Skinner appears, every 60 s; never uploads). Skin
-    requests from a player who imported use that player's collection. None: no player features."""
+    requests from a player who imported use that player's collection. None: no player features.
+
+    `!wg tags` questions (action "info") are answered from the saved tags as soon as they are
+    polled, also while a skin request runs. tag_lookup: look up the tags of new articles on
+    Wikipedia in one background thread (TagWorker)."""
     from ..ttscli import TTSError, TTSNotFound
     from .. import progress
 
@@ -1233,6 +1601,7 @@ def watch(tts, opts: PipelineOptions | None = None, log=None, planner=None, rend
     else:
         log(f"Watching for Magic skin requests (polling every {POLL_INTERVAL:.0f}s). Press Ctrl+C to stop.")
         log(f"  uploads: {'cloud folder ' + repr(opts.cloud_folder) if opts.upload else 'off (file:// URLs, this PC only)'}")
+    tagger = TagWorker(opts, log) if tag_lookup else None
     attached: dict[str, float] = {}       # multiplayer Skinner guid -> last re-attach
     player_colls: dict[str, tuple] = {}   # steam id -> (collection.json mtime, (lang, cards))
     collection = None
@@ -1262,10 +1631,39 @@ def watch(tts, opts: PipelineOptions | None = None, log=None, planner=None, rend
             for q in [q for q in reqs if q.get("action") == "import"]:
                 worker.submit_import(q, str(q.get("skinner") or ""))
             reqs = [q for q in reqs if q.get("action") != "import"]
+        infos = [q for q in reqs if q.get("action") == "info"]
+        reqs = [q for q in reqs if q.get("action") != "info"]
         with qlock:
             seen = {(q.get("skinner"), q.get("id")) for q in queue}
             queue.extend(q for q in reqs if (q.get("skinner"), q.get("id")) not in seen)
+        for q in infos:
+            _answer_info(q)
         return n
+
+    def _answer_info(q: dict) -> None:
+        """`!wg tags`: from the saved tags, at once (also from the heartbeat, during a skin)."""
+        color, sid = str(q.get("color") or ""), str(q.get("steam_id") or "")
+
+        def own_title(cid: int, lang: str) -> str:
+            files = [collection_file(opts)]
+            if worker is not None and sid:
+                files.append(P.player_dir(players.cache_dir, sid) / "collection.json")
+            for f in files:
+                have, titles, _ = scan_collection(f) if f else ("", {}, [])
+                if have == lang and titles.get(cid):
+                    return titles[cid]
+            return ""
+
+        try:
+            msgs = info_lines(q, opts.cache_dir, tagger is not None and tagger.active, own_title)
+        except Exception as e:  # noqa: BLE001 - a question must never disturb the helper
+            log(f"  (could not answer a tags question: {e.__class__.__name__}: {e})")
+            msgs = ["WikiGacha: the host's helper could not read the tags."]
+        log(f"[{datetime.now():%H:%M:%S}] Tags of {_int(q.get('total')) or 1} card(s) shown to {color or '?'}")
+        try:
+            SkinnerLink(tts, str(q.get("skinner") or "") or None).done(q.get("id"), color, msgs, sid)
+        except WGTTSError as e:
+            log(f"  (could not report back to the game: {e})")
 
     def _maybe_attach() -> None:
         if worker is None:
@@ -1418,6 +1816,8 @@ def watch(tts, opts: PipelineOptions | None = None, log=None, planner=None, rend
     try:
         return _loop()
     except KeyboardInterrupt:
+        if tagger is not None:
+            tagger.stop()
         # tell the players whose requests will not be answered now (never leave them waiting)
         with qlock:
             pending = current + queue
@@ -1454,6 +1854,8 @@ def watch(tts, opts: PipelineOptions | None = None, log=None, planner=None, rend
     finally:
         if worker is not None:
             worker.stop()
+        if tagger is not None:
+            tagger.stop()
 
 
 class _Locked:
