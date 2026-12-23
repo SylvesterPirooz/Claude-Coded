@@ -341,6 +341,9 @@ def _lua_quote(s: str) -> str:
     return lua_long_string(s)
 
 
+ART_PATIENCE = 60.0         # seconds a build spends on pictures that won't download (see ArtCache)
+
+
 def art_progress(label: str, total: int) -> tuple[ProgressLine, callable]:
     """ArtCache.prefetch progress -> one updating line "<label>: 812/7,240 images (31 without art)".
     prefetch only reports the images it downloads (todo of them); the others were cached."""
@@ -577,7 +580,7 @@ def build(opts: BuildOptions, tts=None, log=print) -> BuildResult:
     log(f"  {len(cards)} '{lang}' cards")
 
     # 2. art
-    art_cache = ArtCache(cache / "art")
+    art_cache = ArtCache(cache / "art", patience=ART_PATIENCE)
     reqs = []
     for c in cards:
         p, u = art_source(raw[c.id])
@@ -590,6 +593,8 @@ def build(opts: BuildOptions, tts=None, log=print) -> BuildResult:
     res.art_ok = sum(1 for p in art_paths.values() if p)
     res.art_missing = len(cards) - res.art_ok - res.art_masked
     log(f"  art: {res.art_ok} images, {res.art_missing} without an image, {res.art_masked} masked")
+    if art_cache.skipped:
+        log(f"  {art_cache.skipped} picture(s) skipped for now: the downloads are too slow. The next build tries again.")
 
     # 2b. collection cache for MTG mode (`skin`/`watch` read it: no passphrase needed at skin time)
     if opts.limit:

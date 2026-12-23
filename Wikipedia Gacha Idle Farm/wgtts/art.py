@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +30,8 @@ MAX_BYTES = 25 * 1024 * 1024
 MAX_SIDE = 1400           # downscale big art on load (the art box is < 600 px)
 EXTS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
         "image/avif": "avif", "image/svg+xml": None}
+PATIENCE_PER_TODO = 0.25  # seconds added to `patience` per picture to fetch...
+PATIENCE_PER_IMAGE = 3.0  # ...and per picture that arrives
 NEG_TTL = 30 * 86400      # re-try remembered misses after 30 days
 _IMG_EXTS = ("jpg", "png", "webp", "gif", "avif", "bmp", "tif")
 
@@ -97,11 +99,14 @@ class ArtCache:
     """root: where new art is written. shared (optional): another ArtCache that is only READ
     (a player's import reuses the host's art when the source matches, but never overwrites it).
     trusted_only: only fetch from TRUSTED_ART_HOSTS (backups from other people).
-    cancel (optional): an Event that stops downloads like Ctrl+C does (the helper stopping)."""
+    cancel (optional): an Event that stops downloads like Ctrl+C does (the helper stopping).
+    patience (optional, seconds): prefetch() gives up on pictures that keep failing after about this
+    long. The more there are to fetch and the more arrive, the longer it goes on, so a big first
+    download isn't cut short. `skipped` counts what it left for the next run."""
 
     def __init__(self, root: Path | None = None, concurrency: int = 4, timeout: float = 30, retries: int = 3,
                  shared: "ArtCache | None" = None, trusted_only: bool = False,
-                 cancel: threading.Event | None = None):
+                 cancel: threading.Event | None = None, patience: float | None = None):
         self.root = Path(root) if root else CACHE_DIR / "art"
         self.concurrency = max(1, min(4, concurrency))
         self.timeout = timeout
@@ -109,6 +114,8 @@ class ArtCache:
         self.shared = shared
         self.trusted_only = trusted_only
         self._cancel = cancel
+        self.patience = patience
+        self.skipped = 0
         self._stop = threading.Event()      # set on Ctrl+C: running fetches give up quickly
         self._opener = urllib.request.build_opener(_TrustedRedirect) if trusted_only else None
 
@@ -261,6 +268,7 @@ class ArtCache:
 
     def prefetch(self, reqs: list[ArtRequest], progress=None) -> dict[int, Path | None]:
         """Fetch many (<= 4 at a time). progress(done, total, failed) is called as they finish."""
+        self.skipped = 0
         out: dict[int, Path | None] = {}
         todo = []
         for r in reqs:
@@ -278,17 +286,32 @@ class ArtCache:
         self._stop.clear()
         ex = ThreadPoolExecutor(max_workers=self.concurrency)
         futs = {ex.submit(self.fetch, r): r for r in todo}
+        waiting = set(futs)
+        end = None if self.patience is None else time.monotonic() + self.patience + PATIENCE_PER_TODO * len(todo)
         try:
-            for f in as_completed(futs):
-                r = futs[f]
-                try:
-                    out[r.id] = f.result()
-                except Exception:  # never let one image kill the build
-                    out[r.id] = None
-                done += 1
-                failed += out[r.id] is None and bool(self.urls_for(r.lang, r.image_path, r.image_url))
-                if progress:
-                    progress(done, len(todo), failed)
+            while waiting:
+                left = None if end is None else end - time.monotonic()
+                if left is not None and left <= 0:
+                    # running downloads stop by themselves; one that still arrives is cached for next time
+                    self._stop.set()
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    self.skipped = len(waiting)
+                    for f in waiting:
+                        out[futs[f].id] = None
+                    return out
+                ready, waiting = wait(waiting, timeout=left, return_when=FIRST_COMPLETED)
+                for f in ready:
+                    r = futs[f]
+                    try:
+                        out[r.id] = f.result()
+                    except Exception:  # never let one image kill the build
+                        out[r.id] = None
+                    done += 1
+                    if out[r.id] is not None and end is not None:
+                        end += PATIENCE_PER_IMAGE
+                    failed += out[r.id] is None and bool(self.urls_for(r.lang, r.image_path, r.image_url))
+                    if progress:
+                        progress(done, len(todo), failed)
                 if self._cancel is not None and self._cancel.is_set():
                     raise ArtCancelled("stopped")    # the helper is stopping: same fast exit as Ctrl+C
         except BaseException:
