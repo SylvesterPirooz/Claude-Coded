@@ -36,7 +36,7 @@ import os
 import random
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
+from typing import Iterable, NamedTuple, Optional
 
 from . import scryfall as sfmod
 from .model import (NAME_CLOSE, NAME_OPEN, UNSKINNABLE_LAYOUTS, CardApply, FacePlan, ObjectApply,
@@ -110,7 +110,7 @@ class Assignment:
     shared: bool = False                         # main WG name also used by another oracle_id
     protect_named: bool = False                  # "named <self>" clauses keep the real name
     copies: int = 0                              # skinned states using this oracle_id
-    match: str = ""                              # main: "exact" | "wider" | "random"; "" = colorless
+    match: str = ""                              # main: "exact" | "wider" | "type" | "random"; "" = colorless
     back_match: str = ""                         # same for `back` ("" also when affinities are off)
 
 
@@ -133,7 +133,8 @@ class PlanReport:
         cm = c.get("color_match")
         if cm:
             out.append(f"  color match: {cm['exact']} exact theme, {cm['wider']} wider theme, "
-                       f"{cm['random']} random, {cm['colorless']} colorless")
+                       f"{cm['random']} random, {cm['colorless']} colorless"
+                       + (f", {cm['type']} picked for the card type" if cm.get("type") else ""))
         if c.get("scryfall_calls") is not None:
             out.append(f"  Scryfall requests: {c['scryfall_calls']}")
         by = {}
@@ -748,9 +749,9 @@ def plan_request(objects: Iterable[ObjectDesc], collection, rng=None, *, scry=No
     if affinities:
         cm = {"exact": 0, "wider": 0, "random": 0, "colorless": 0}
         for a in assignments.values():
-            cm[a.match or "colorless"] += 1
-            if a.back is not None:
-                cm[a.back_match or "colorless"] += 1
+            for m in (a.match, a.back_match) if a.back is not None else (a.match,):
+                m = m or "colorless"
+                cm[m] = cm.get(m, 0) + 1
         report.counts["color_match"] = cm
     if assignments and len(coll) < names_needed:
         report.warnings.append(
@@ -759,7 +760,8 @@ def plan_request(objects: Iterable[ObjectDesc], collection, rng=None, *, scry=No
     shared = sorted(a.oracle_name for a in assignments.values() if a.shared)
     if shared:
         report.warnings.append(f"{len(shared)} Magic card(s) share a WikiGacha name with another card "
-                               "(collection too small); their 'named …' clauses keep the real name")
+                               + ("(collection too small)" if len(coll) < names_needed or not affinities else
+                                  "(too few articles suit these cards, see FILTERS.md)") + "; their 'named …' clauses keep the real name")
     if named_kept:
         report.warnings.append("real name kept in 'named …' clause: " + ", ".join(sorted(named_kept)))
     if assignments and coll_art == 0:
@@ -874,30 +876,85 @@ def _face_colors(card: dict, face: dict) -> tuple:
     return _colors_in(card.get("produced_mana")) or _colors_in(card.get("color_identity")), False
 
 
-# What an article is about (affinity.kind) decides which cards may get it: people and animals only
-# creatures, events only instants and sorceries, everything else any card.
-_THING, _LIVING, _HAPPENING, _UNKNOWN = range(4)
-_KINDS = {"": _THING, "person": _LIVING, "animal": _LIVING, "event": _HAPPENING}
+# What an article is about (affinity.kind, see wikitags.KINDS and FILTERS.md) decides which cards may
+# get it; an article about anything else can go on any card.
+_THING, _LIVING, _HAPPENING, _UNKNOWN, _TOWN, _TRANSPORT, _VEHICLE, _AIRCRAFT, _FLYER = range(9)
+_KINDS = {"": _THING, "person": _LIVING, "animal": _LIVING, "event": _HAPPENING, "town": _TOWN, "transport": _TRANSPORT,
+          "vehicle": _VEHICLE, "aircraft": _AIRCRAFT, "flyer": _FLYER}
+_NO_COLOR = frozenset({_TOWN, _TRANSPORT, _VEHICLE, _AIRCRAFT})
 
 
-def _accepts(card: dict, face: dict) -> tuple:
+class _Take(NamedTuple):
+    """What a face takes: the kinds of article it accepts, and which of them it asks for by itself,
+    whatever their color. `own` holds groups of kinds, tried at `step` in this order before that step's
+    color match; `even`: the groups and the color match get the same chance to go first."""
+    kinds: tuple
+    own: tuple = ()
+    step: str = "exact"
+    even: bool = False
+
+
+_ANY = _Take((_THING,))
+_CREATURE = _Take((_THING, _LIVING))
+_SPELL = _Take((_THING, _HAPPENING))
+_BASIC_LAND = _Take((_THING, _TOWN), ((_TOWN,),), "wider", True)       # a Forest is a forest first
+_COLORED_LAND = _Take((_THING, _TOWN), ((_TOWN,),), "exact", True)
+_COLORLESS_LAND = _Take((_THING, _TOWN, _TRANSPORT), ((_TOWN,), (_TRANSPORT,)), "exact", True)
+_VEHICLE_CARD = _Take((_THING, _VEHICLE), ((_VEHICLE,),))
+_FLYING_VEHICLE = _Take((_THING, _VEHICLE, _AIRCRAFT, _FLYER), ((_AIRCRAFT,), (_VEHICLE,), (_FLYER,)))
+_FLYING_CREATURE = _Take((_THING, _LIVING, _AIRCRAFT, _FLYER), ((_AIRCRAFT, _FLYER),))
+_FLYING_OTHER = _Take((_THING, _AIRCRAFT, _FLYER), ((_AIRCRAFT, _FLYER),))
+
+
+def _has_flying(card: dict, face: dict) -> bool:
+    """Flying as a keyword of the face itself, not given to something else or only at times."""
+    text = face.get("oracle_text")
+    if text is None and face is card and card.get("card_faces"):
+        text = card["card_faces"][0].get("oracle_text")
+    for line in re.sub(r"\([^()]*\)", "", text or "").split("\n"):
+        if re.match(r"LEVEL \d", line):         # from here on: only after leveling up
+            break
+        words = [w.strip().lower() for w in re.split(r"[,;]", line)]
+        if words[0] == "flying" or (not line.rstrip().endswith((".", '"', "”")) and "|" not in line and "flying" in words):
+            return True
+    return False
+
+
+def _makes_colors(card: dict, face: dict) -> bool:
+    """Whether this land face makes colored mana. (Its color to match may still come from its other abilities.)"""
+    sub = (face.get("type_line") or card.get("type_line") or "").split(" // ")[0].partition(" — ")[2]
+    if any(w in _BASIC_COLORS for w in sub.split()):
+        return True
+    added = "" if face is card else " ".join(_ADD_MANA.findall(face.get("oracle_text") or ""))
+    if added:
+        return bool(_ANY_COLOR.search(added) or _mana_colors(added))
+    return bool(_colors_in(card.get("produced_mana")))
+
+
+def _accepts(card: dict, face: dict) -> _Take:
     """The kinds of article this face may get (of a whole card: its front). A land creature is a land."""
-    types = (face.get("type_line") or card.get("type_line") or "").split(" // ")[0].split(" — ")[0].split()
+    main, _, sub = (face.get("type_line") or card.get("type_line") or "").split(" // ")[0].partition(" — ")
+    types = main.split()
     if "Land" in types:
-        return (_THING,)
-    if "Creature" in types:
-        return (_THING, _LIVING)
+        if not _makes_colors(card, face):
+            return _COLORLESS_LAND
+        return _BASIC_LAND if "Basic" in types else _COLORED_LAND
     if "Instant" in types or "Sorcery" in types:
-        return (_THING, _HAPPENING)
-    return (_THING,)
+        return _SPELL
+    flying = _has_flying(card, face)
+    if "Vehicle" in sub.split():
+        return _FLYING_VEHICLE if flying else _VEHICLE_CARD
+    if "Creature" in types:
+        return _FLYING_CREATURE if flying else _CREATURE
+    return _FLYING_OTHER if flying else _ANY
 
 
-def _main_accepts(unit: dict) -> tuple:
+def _main_accepts(unit: dict) -> _Take:
     c = unit["card"]
     return _accepts(c, unit["face"] or (sfmod.faces(c)[0] if sfmod.is_two_image(c) else c))
 
 
-def _sub_accepts(unit: dict, idx: int) -> tuple:
+def _sub_accepts(unit: dict, idx: int) -> _Take:
     fl = unit["card"].get("card_faces") or []
     return _accepts(unit["card"], fl[idx] if idx < len(fl) else {})
 
@@ -928,11 +985,12 @@ class _ThemePool:
     exact match first, then the wider ones, ...), so no card uses up an article whose color another
     card of the batch could still match.  A card only gets the kinds of article it accepts (_accepts);
     one whose tags aren't known (it could be any kind) only when nothing better is left."""
-    STEPS = ("exact", "wider", "neutral", "other", "unknown")
+    STEPS = ("exact", "wider", "neutral", "other")
 
     def __init__(self, coll: list, rnd: random.Random, affinities):
         self.order = list(coll)
         rnd.shuffle(self.order)
+        self.rnd = rnd
         self.uses = [0] * len(self.order)
         self.levels: list = []          # per article {color: 2 exact | 1 wider}
         self.kinds: list = []           # per article: its kind
@@ -942,11 +1000,13 @@ class _ThemePool:
             colors = getattr(a, "colors", None) or {}
             kind = _UNKNOWN if a is None else _KINDS.get(getattr(a, "kind", ""), _THING)
             self.kinds.append(kind)
-            lv = {c: (2 if s.level >= 2 else 1) for c, s in colors.items() if c in _WUBRG and s.level >= 1}
+            lv = {} if kind in _NO_COLOR else {
+                c: (2 if s.level >= 2 else 1) for c, s in colors.items() if c in _WUBRG and s.level >= 1}
             self.levels.append(lv)
             art = bool(w.art_path)
             for c, n in lv.items():
                 self.queues.setdefault((art, "exact" if n == 2 else "wider", c, kind), []).append(i)
+            self.queues.setdefault((art, "own", "", kind), []).append(i)
             self.queues.setdefault((art, "other" if lv else "neutral", "", kind), []).append(i)
         for q in self.queues.values():
             q.reverse()
@@ -954,27 +1014,43 @@ class _ThemePool:
     def _level(self, i: int, target: frozenset) -> int:
         return max((n for c, n in self.levels[i].items() if c in target), default=0)
 
-    def _unused(self, art: bool, step: str, target: frozenset, kinds: tuple) -> Optional[int]:
+    def _unused(self, art: bool, step: str, target: frozenset, take: _Take) -> Optional[int]:
         """A random unused article for this step.  "other" needs no color check: a card only gets
         there once every article of its own colors (with the same art-ness) is taken."""
+        kinds = take.kinds
         if step == "unknown":
             step, kinds = "neutral", (_UNKNOWN,)
-        best = None
-        for c in (sorted(target) if step in ("exact", "wider") else ("",)):
-            for kind in kinds:
-                q = self.queues.get((art, step, c, kind)) or []
-                while q and self.uses[q[-1]]:
-                    q.pop()
-                if q and (best is None or q[-1] < best[-1]):
-                    best = q
-        return best.pop() if best else None
+        keys = [(art, step, c, kind) for c in (sorted(target) if step in ("exact", "wider") else ("",)) for kind in kinds]
+        groups = [keys]
+        if take.own and take.step == step:
+            groups = [[(art, "own", "", kind) for kind in group] for group in take.own] + groups
+            if take.even:                       # (there are far more towns than exact matches)
+                self.rnd.shuffle(groups)
+        for group in groups:
+            best = self._next(group)
+            if best:
+                return best.pop()
+        return None
 
-    def _reuse(self, prefer_art: bool, target: frozenset, exclude: set, kinds: tuple) -> int:
+    def _next(self, keys: list) -> Optional[list]:
+        """The queue among these whose next unused article comes first."""
+        best = None
+        for key in keys:
+            q = self.queues.get(key) or []
+            while q and self.uses[q[-1]]:
+                q.pop()
+            if q and (best is None or q[-1] < best[-1]):
+                best = q
+        return best
+
+    def _reuse(self, prefer_art: bool, target: frozenset, exclude: set, take: _Take) -> int:
+        kinds = take.kinds
         every = range(len(self.order))
         cands = [i for i in every if self.order[i].id not in exclude] or every
         # sharing a name beats an article of the wrong kind
         cands = ([i for i in cands if self.kinds[i] in kinds] or [i for i in every if self.kinds[i] in kinds]
-                 or [i for i in cands if self.kinds[i] == _UNKNOWN] or cands)
+                 or [i for i in cands if self.kinds[i] == _UNKNOWN]
+                 or [i for i in every if self.kinds[i] == _UNKNOWN] or cands)
 
         def cost(i):
             lv = self._level(i, target)
@@ -983,29 +1059,32 @@ class _ThemePool:
         return min(cands, key=cost)
 
     def draw(self, wants: list, prefer_art: bool) -> list:
-        """wants: [(colors, taken, kinds of article)] in priority order; `taken` is the set of article ids the
-        Magic card already uses (updated here).  -> [(WGCard, "exact"|"wider"|"random"|"")]"""
+        """wants: [(colors, taken, _Take)] in priority order; `taken` is the set of article ids the
+        Magic card already uses (updated here).  -> [(WGCard, "exact"|"wider"|"type"|"random"|"")]"""
         got: list = [None] * len(wants)
         left = list(range(len(wants)))
-        for art in (prefer_art, not prefer_art):
-            for step in self.STEPS:
+        rounds = [(art, step) for art in (prefer_art, not prefer_art) for step in self.STEPS]
+        for art, step in rounds + [(prefer_art, "unknown"), (not prefer_art, "unknown")]:
+            if left:
                 rest = []
-                if step == "neutral":   # creatures and spells have articles of their own: they choose last
-                    left.sort(key=lambda n: (len(wants[n][2]), n))
+                if step == "neutral":   # creatures, spells and lands have articles of their own: they choose last
+                    left.sort(key=lambda n: (len(wants[n][2].kinds), n))
                 for n in left:
                     i = self._unused(art, step, wants[n][0], wants[n][2])
                     if i is None:
                         rest.append(n)
                     else:
-                        got[n] = self._use(i, *wants[n][:2])
+                        got[n] = self._use(i, *wants[n])
                 left = rest
         for n in left:                  # every article is used: share, least used first
-            got[n] = self._use(self._reuse(prefer_art, *wants[n]), *wants[n][:2])
+            got[n] = self._use(self._reuse(prefer_art, *wants[n]), *wants[n])
         return got
 
-    def _use(self, i: int, target: frozenset, taken: set) -> tuple:
+    def _use(self, i: int, target: frozenset, taken: set, take: _Take) -> tuple:
         self.uses[i] += 1
         taken.add(self.order[i].id)
+        if any(self.kinds[i] in group for group in take.own):
+            return self.order[i], "type"
         return self.order[i], ("random", "wider", "exact")[self._level(i, target)] if target else ""
 
 

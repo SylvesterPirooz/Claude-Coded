@@ -298,11 +298,11 @@ def _tags_stats(a) -> int:
     print()
     for r in rows:
         print(r[0].ljust(w[0]) + "".join("  " + r[i].rjust(w[i]) for i in range(1, 5)))
-    print(f"\nNo color: {st['no_color']:,}; about people (never a color): {st['people']:,}. "
+    print(f"\nNo color: {st['no_color']:,}; about one person (never a color): {st['people']:,}. "
           "A card that suits two colors equally counts in both.")
-    k = st["kinds"]
-    print(f"Only on creature cards: {k['person']:,} about people, {k['animal']:,} about animals. "
-          f"Only on instants and sorceries: {k['event']:,} about events.")
+    print("\nSome articles only go on some cards (see FILTERS.md):")
+    for kind, (about, where) in wikitags.KINDS.items():
+        print(f"  {st['kinds'][kind]:>6,}  about {about}: only on {where}")
     return 0
 
 

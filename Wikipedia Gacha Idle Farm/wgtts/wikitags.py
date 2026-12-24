@@ -457,13 +457,21 @@ class Score(NamedTuple):
     score: int                  # description hit 3 + tag hit 2
 
 
+# What an article is about -> the only cards it goes on (mtg/plan.py does the matching; FILTERS.md explains it).
+KINDS = {"person": ("a person", "creature cards"), "animal": ("an animal", "creature cards"),
+         "flyer": ("a bird, bug or other flying animal", "cards with flying"),
+         "aircraft": ("an aircraft or spacecraft", "cards with flying"), "vehicle": ("a vehicle", "Vehicle cards"),
+         "event": ("an event", "instants and sorceries"), "town": ("a town or municipality", "lands"),
+         "transport": ("a place of transportation", "colorless lands")}
+_COLORLESS_KINDS = frozenset({"town", "transport", "vehicle", "aircraft"})      # these never have a color
+
+
 @dataclass(frozen=True)
 class Affinity:
     colors: dict[str, Score] = field(default_factory=dict)      # the article's color(s); several: a tie
     people: bool = False                                        # about a person: never has a color
     reasons: dict[str, tuple[str, ...]] = field(default_factory=dict)    # color -> why
-    kind: str = ""                                              # "person" | "animal": only on creature cards;
-                                                                # "event": only on instants and sorceries
+    kind: str = ""                                              # one of KINDS: which cards may get it
 
     @property
     def level(self) -> int:
@@ -714,7 +722,8 @@ _CREATURES = (_ANIMALS + r"|animals?|cats?|dogs?|horses?|racehorses?|pon(?:y|ies
               r"nematodes?|flatworms?|sea (?:slugs?|cucumbers?|urchins?|stars?|anemones?)|starfish|jellyfish|tunicates?|"
               r"scorpions?|centipedes?|millipedes?|ticks?|flea|fleas|mosquito(?:e?s)?|crickets?|grasshoppers?|cicadas?|"
               r"dragonfl(?:y|ies)|damselfl(?:y|ies)|weevils?|cockroach(?:es)?|termites?|aphids?|thrips|lice|louse|"
-              r"herbivores?|carnivores?|omnivores?|(?:sea|water|shore|song)birds?|hominids?|felines?|canines?")
+              r"herbivores?|carnivores?|omnivores?|(?:sea|water|shore|song)birds?|hominids?|felines?|canines?|"
+              r"hornets?|finch(?:es)?|wrens?|sparrows?|kingfishers?|hummingbirds?|hawks?|falcons?|vultures?|swans?|gulls?|mantis(?:es)?|midges?|locusts?")
 _RANK = (r"(?:sub-?|super-?|infra-?)?(?:species|genus|genera|famil(?:y|ies)|orders?|class(?:es)?|tribes?|clades?|phylum|breeds?|"
          r"group|types?|variety|hybrid|common names?)")
 _TAXON = _words(_RANK + r" (?:of|for)")
@@ -818,6 +827,8 @@ def _living(title: str, desc: str, tags) -> str:
         return "animal"
     if tags & _ANIMAL_TAGS and (not text or _TAXON.search(text)) and not _NO_ANIMAL.search(text):
         return "animal"
+    if tags & _ANIMAL_TAGS and _ANIMAL.fullmatch(title.strip()):       # "Hornet": "Largest of the eusocial wasps"
+        return "animal"
     if m := _TITLE_NOTE.search(title):              # "Secretariat (horse)", "Thor (character)"
         if _ANIMAL.search(m.group(1)):
             return "animal"
@@ -828,19 +839,262 @@ def _living(title: str, desc: str, tags) -> str:
         return "animal"
     if _PEOPLE.search(head) and not _NOT_PEOPLE.search(head):
         return "person"
+    if re.fullmatch(r"(?:[\w-]+ )?(?:communit(?:y|ies)|castes?)", head, re.I) and not tags & _PLACE_TAGS and (
+            "Ethnic groups" in tags or re.search(r"\b(?:India|South Asia|Pakistan|Nepal|Sri Lanka|Bangladesh)\b", desc)):
+        return "person"
     return ""
 
 
+# Municipalities, parts of them and the districts around them: these go on any land, but on nothing else.
+# Regions, states and countries are not meant, nor ruins of towns (black) or holy cities (white).
+_TOWN_NEXT = r"and|or|that|which|known|located|situated|formerly|now|founded|established|incorporated"
+_TOWNS = _things(
+    r"villages?|towns?|cit(?:y|ies)|communes?|comun[ei]s?|municipalit(?:y|ies)|suburbs?|exurbs?|neighbou?rhoods?|hamlets?|"
+    r"townships?|boroughs?|megacity|metropolis|conurbation|ortsteil|stadtteil|frazion[ei]|barangays?|barrios?|gminas?|"
+    r"(?:unincorporated|rural|urban|residential|farming|fishing|mining|gated|planned|bedroom|suburban|coastal|island|beach|"
+    r"resort|agricultural|first nations?|inuit) communit(?:y|ies)|community areas?|census[- ]designated places?|"
+    r"(?:populated|inhabited) places?|(?:human|urban|rural|urban-type|work|informal|squatter|former|jewish|israeli|small|dispersed) settlements?|"
+    r"(?:urban|rural|dispersed rural|populated) (?:localit(?:y|ies)|areas?)|(?:unorganized|unincorporated) territor(?:y|ies)|"
+    r"(?:village|town) development committees?|union councils?|local government areas?|"
+    r"municipal (?:units?|districts?|boroughs?|arrondissements?)|county seats?|county towns?|civil parish(?:es)?|municipal seats?|territorial authorit(?:y|ies)|gram panchayats?|"
+    r"regenc(?:y|ies)|partidos?|planning areas?|khet|tambons?|mukims?|hromadas?|corregimientos?|council areas?|hill stations?|selo|thanas?|kecamatan|"
+    r"samtgemeinde|verbandsgemeinde|townlands?|special wards?|rion[ei]|(?:residential|inner[- ]city|urban) areas?|"
+    r"(?:city|town|state|federal|national|provincial|regional|district|administrative|former) capitals?|kibbutz(?:im)?|moshav(?:im)?|shtetl", _TOWN_NEXT)
+# The whole subject has to be one of these: "District in Iran", but not "School district in Ohio".
+_TOWN_MOD = (r"(?:(?:former|administrative|rural|urban|metropolitan|city|inner|outer|central|coastal|residential|small|large|largest|"
+             r"historical|second-level|third-level|autonomous|non-metropolitan|suburban|inner-city|affluent|upscale|business|"
+             r"red-light|shopping|financial|entertainment|most populous|\d+(?:st|nd|rd|th)) )*")
+_DISTRICT = re.compile(rf"{_TOWN_MOD}(?:districts?|sub-?districts?|count(?:y|ies)|parish(?:es)?|arrondissements?|cantons?|raions?|tehsils?|"
+                       r"talukas?|taluks?|upazilas?|woredas?|wards?|prefecture-level division|capital|municipal area|settlements?)", re.I)
+_NAMED_DISTRICT = re.compile(r"(?:[^\W\d_a-z][\w'’-]* ){1,2}[Dd]istrict")                              # "Warsaw district"
+_OTHER_DISTRICT = _words(r"school|electoral|judicial|police|fire|historic|congressional|legislative|senate|water|park|health|lakes?|peak|"
+                         r"transit|federal|court|council|special|conservation|improvement|utility|hospital|library")
+_AREA_OF_CITY = re.compile(r"(?:Area|Part) (?:of|in) (?:(?:the|north|south|east|west|central|inner|\w+ern) )*[^\W\d_a-z][\w'’ -]*, [^\W\d_a-z]")
+_VAGUE = re.compile(rf"{_TOWN_MOD}(?:places?|communit(?:y|ies)|localit(?:y|ies))", re.I)           # "Place in Hungary"
+_PART = re.compile(rf"{_TOWN_MOD}(?:areas?|parts?|quarters?|sections?|sectors?|divisions?)", re.I)    # needs the tag as well
+_CITY_STATE = _words(r"city-states?|microstate|(?:island )?country|special administrative region|seat of government")    # with the tag
+_NOT_TOWN = _words(r"fictional|fictitious|legendary|mythical|mythological|mythic|biblical|imaginary|hol(?:y|iest)|sacred|roman catholic|catholic|"
+                   r"anglican|ecclesiastical|sister|legal|divorce|autonomous communit(?:y|ies)|archa?eological")
+_SERVING = re.compile(r"\s(?:serving|representing|covering|serves|for|connecting|linking|named|called|owned|run|operated|"
+                      r"dedicated|belonging|adjacent|next)\s|(?<!and)\sthe\s", re.I)
+_ABOUT_TOWN = _words(r"history|histories|timeline|geography|economy|demographics|culture|politics|government|mayors?|transport(?:ation)?|"
+                     r"education|architecture|sports?|flag|seal|coat of arms|council|halls?|police|tourism|climate|media|railway|"
+                     r"stations?|streets?|roads?|bridges?|parks?|squares?|schools?|church|airport|stadium|buildings?|towers?|"
+                     r"houses?|hotels?|museums?|district courts?|markets?|skyline|neighbou?rhoods in|"
+                     r"cities|towns|villages|urban|status|alliance|idiot|freedom")
+
+
+def _is_town(title: str, desc: str, tags) -> bool:
+    """A municipality or the like, not something in one, serving one or about one."""
+    if title.startswith(("List of ", "Lists of ")) or _WORK_TITLE.search(title):
+        return False
+    text = _PARENS.sub("", desc).strip()
+    if not text:
+        return bool(tags & _PLACE_TAGS) and not tags & _WORK_TAGS and not _ABOUT_TOWN.search(title)
+    if _NOT_TOWN.search(text) or _SHOW.search(text):
+        return False
+    head = _SERVING.split(_HEAD.split(_subject(desc), maxsplit=1)[0], maxsplit=1)[0]
+    if _HISTORIC.search(head) or _ANCIENT.search(head):
+        return False
+    parts = [p.strip() for p in re.split(r",|;|\sand\s", head)]
+    first = parts[0]
+    if _TOWNS.search(head):
+        return True
+    if any(_DISTRICT.fullmatch(p) or _NAMED_DISTRICT.fullmatch(p) for p in parts) and not _OTHER_DISTRICT.search(text):
+        return True
+    if _AREA_OF_CITY.match(text) or re.match(r"(?:\w+ )?[Ll]ocality of [A-Z]", text):
+        return True
+    if _VAGUE.fullmatch(first):
+        return bool(tags & _PLACE_TAGS) or text[len(first):].startswith(" in ")
+    if first.lower() == "quarter" and re.match(r"Quarter of [A-Z]", text):
+        return True
+    return bool(tags & _PLACE_TAGS and (_PART.fullmatch(first) or _CITY_STATE.search(text)))
+
+
+# --- things that fly, vehicles and the places vehicles need
+_FLYING = _words(
+    r"(?:\w+)?birds?|(?:mega|micro|fruit |vesper )?bats?|flying fox(?:es)?|moths?|butterfl(?:y|ies)|(?:\w+)?fl(?:y|ies)|(?:bumble)?bees?|wasps?|"
+    r"hornets?|insects?|(?:true )?bugs?|beetles?|weevils?|mosquito(?:e?s)?|midges?|gnats?|cicadas?|grasshoppers?|locusts?|crickets?|"
+    r"flying (?:mammals?|reptiles?)|finch(?:es)?|wrens?|sparrows?|kingfishers?|hummingbirds?|mantis(?:es)?|mantids?|ladybirds?|ladybugs?|lacewings?|thrips|aphids?|termites?|ants?|cockroach(?:es)?|"
+    r"owls?|eagles?|hawks?|falcons?|vultures?|parrots?|pigeons?|doves?|ducks?|geese|goose|swans?|gulls?|songbirds?|raptors?|pterosaurs?|pterodactyls?")
+_FLYING_TAGS = frozenset({"Birds", "Insects", "Lepidoptera", "Beetles"})
+_FLIGHTLESS = _words(r"flightless|wingless|struthio|dromaius|casuarius|apteryx|aepyornis|mullerornis|dinornis|spheniscus|eudyptes|pygoscelis|"
+                     r"aptenodytes|hesperornis|phorusrhac\w+|kagu|weka|takah[eē]|k[aā]k[aā]p[oō]|penguins?|ostrich(?:es)?|emus?|kiwis?|cassowar(?:y|ies)|rheas?|moas?|ratites?|elephant birds?|"
+                     r"dodo|great auk|(?<!prairie )chickens?|(?:domestic|breeds? of(?: domestic)?) turkeys?|domestic turkeys?|"
+                     r"fleas?(?! beetles?)|lice|louse(?! fl(?:y|ies))|silverfish")
+_ANY_CREATURE = _words(_CREATURES + "|" + r"hornets?|finch(?:es)?|wrens?|sparrows?|kingfishers?|hummingbirds?|mammoths?|flying (?:mammals?|reptiles?)|"
+                       r"\w+fl(?:y|ies)|\w+birds?|mantis(?:es)?|midges?|gnats?|locusts?|hawks?|falcons?|vultures?|doves?|swans?|gulls?")
+_NOT_ITSELF = re.compile(r"\s(?:that|which|known|used|bred|including|parasitic|parasiti[sz]ing|infecting|infesting|feeding|related|resembling|mimicking)\s", re.I)
+
+# What moves
+_AIRCRAFT = (
+    r"(?:\w+)?aircraft|air ?planes?|aeroplanes?|airliners?|jetliners?|(?:fighter|attack|spy|passenger|cargo|transport|war|sea|float|sail|bi|mono|tri|ski)[ -]?planes?|"
+    r"(?:business|private|jumbo|fighter|regional|passenger|executive|military|light|trainer) jets?|jet (?:fighters?|trainers?|bombers?)|"
+    r"(?:heavy|medium|light|strategic|tactical|dive|torpedo|stealth|night|naval|interceptor|fast|supersonic|escort|multirole|stealth multirole|air superiority) "
+    r"(?:fighters?|bombers?)|fighter-bombers?|(?:\w+ )?helicopters?|(?:military |hang |training )?gliders?|paragliders?|flying boats?|airships?|zeppelins?|blimps?|"
+    r"(?:hot[ -]air|gas|observation|barrage) balloons?|auto ?gyros?|gyrocopters?|gyroplanes?|rotorcraft|tiltrotors?|(?:\w+ )?drones?|"
+    r"unmanned aerial vehicles?|UAVs?|ultralights?|(?:\w+)?spacecraft|spaceplanes?|space (?:shuttles?|probes?|capsules?|stations?|telescopes?)|"
+    r"(?:\w+ )?orbiters?|launch vehicles?|(?:[\w-]+ )?rockets?|(?:nano|micro|cube)satellites?|cubesats?|"
+    r"(?:artificial|communications?|weather|military|reconnaissance|navigation|earth observation|scientific|research|television|broadcasting|"
+    r"meteorological|telecommunications?|spy|remote sensing|imaging) satellites?")
+_VEHICLES = (
+    r"(?<!investment )(?<!purpose )(?<!financial )(?<!funding )(?:motor |land |armou?red |military |electric |off-road |all-terrain |utility |amphibious |tracked |combat |fighting |recovery |concept )?vehicles?|"
+    r"(?<!cable )(?<!playing )cars?|automobiles?|sports ?cars?|supercars?|hatchbacks?|sedans?|saloons?(?= (?:car|produced|built|manufactured))|coup[eé]s?|roadsters?|"
+    r"microcars?|grand tourers?|(?:sport|motor|dirt|mountain|touring|racing) bikes?|freighters?|minivans?|vans?|SUVs?|crossovers?|limousines?|taxicabs?|pickups?|trucks?|lorr(?:y|ies)|tractors?|(?<!data )(?<!computer )(?<!serial )bus(?:es)?|"
+    r"minibus(?:es)?|trolleybus(?:es)?|motor ?cycles?|motorbikes?|scooters?|mopeds?|(?:motor)?bicycles?|tricycles?|velomobiles?|snowmobiles?|"
+    r"(?<!think )(?<!fish )(?<!water )(?<!septic )(?<!storage )(?<!fuel )(?<!gas )(?<!oil )(?<!shark )tanks?|tankettes?|tank destroyers?|"
+    r"self-propelled (?:\w+ )?(?:guns?|howitzers?|artillery)|(?:armou?red )?personnel carriers?|half-tracks?|bulldozers?|"
+    r"(?:\w+ )?locomotives?|railcars?|railbus(?:es)?|trainsets?|(?:electric |diesel )?multiple[ -]units?|(?:railway|railroad|passenger|freight|"
+    r"tram|sleeping|dining) (?:cars?|carriages?|wagons?)|trams?|streetcars?|(?:\w+ )?trains?|rolling stock|"
+    r"(?:\w+)?ships?|(?:\w+)?boats?|(?<!blood )(?<!pressure )(?<!cooking )(?<!drinking )(?<!ceramic )vessels?|(?:aircraft|escort|bulk|helicopter) carriers?|"
+    r"(?:battle|light |heavy |armou?red |protected |auxiliary )?cruisers?|destroyers?|(?:destroyer )?escorts?(?= (?:built|of))|frigates?|corvettes?|submarines?|submersibles?|"
+    r"U-boats?|dreadnoughts?|pre-dreadnoughts?|ironclads?|minesweepers?|minelayers?|sloops?(?:-of-war)?|brigs?|brigantines?|schooners?|barques?|barquentines?|"
+    r"galleons?|galleys?|triremes?|longships?|clippers?|ketch(?:es)?|cutters?|yachts?|dingh(?:y|ies)|catamarans?|canoes?|kayaks?|ferr(?:y|ies)|steamers?|"
+    r"paddle steamers?|trawlers?|tugs?|barges?|junks?|dhows?|icebreakers?|(?:ocean |passenger )?liners?|(?:oil |fleet )?tankers?|hovercraft|hydrofoils?|landing craft|watercraft|"
+    r"third-rates?|(?:first|second|fourth|fifth|sixth)-rates?|ships? of the line|"
+    r"chariots?|(?:horse-drawn |stage)?coach(?:es)?(?= (?:used|drawn))|stagecoach(?:es)?|carriages?|carts?|wagons?|sleds?|sleighs?|rickshaws?")
+_MADE = (r"and|or|that|which|built|used|operated|launched|sunk|scuttled|wrecked|produced|manufactured|designed|developed|made|introduced|converted|"
+         r"commissioned|lost|preserved|owned|class(?:es)?|types?|models?|series|famil(?:y|ies)|prototypes?|variants?|concepts?|project|proposals?|design|"
+         r"(?!speed|feed|seed|shed|bed|need)[a-z]+ed|(?:special|specifical|original|previous|former|current|primari|main|partial|full)ly|"
+         r"flown|driven|held|drawn|sent|capable|able|using|carrying|without")
+# These say "spacecraft" or "aircraft" only together with the tag: moons are satellites too.
+_IN_SPACE = _things(r"satellites?|rovers?|landers?|impactors?|launch systems?|(?:\w+ )?space observator(?:y|ies)|(?:space )?observator(?:y|ies)|space planes?", _MADE)
+_IN_AIR = _things(r"bombers?|interceptors?|jets?|balloons?|fighters?", _MADE)
+_SPACE_NOTE = re.compile(r"\((?:spacecraft|satellite|space probe|rover|rocket|rocket family)\)$", re.I)
+_TO_FLY = _words(r"flying (?:vehicle|machine)|able to fly|designed to fly")
+_NOT_REAL = _words(r"toy|miniature|scale models?|physical model|slot|model kit")
+_WEAPON = _words(r"air-to-\w+|surface-to-\w+|unguided|artillery|military rockets?|anti-\w+")
+_OBJECT = re.compile(r"\b\w+ing (?:an?|the)\s|^(?:person|people|someone|act|practice|process)\b", re.I)     # "Riding a bicycle"
+_AIRCRAFT_HEAD, _VEHICLE_HEAD = _things(_AIRCRAFT, _MADE), _things(_VEHICLES, _MADE)
+# These name other things as well ("Transparent tank of water", "Organic vessel"): alone they need a tag.
+_MAYBE_VEHICLE = re.compile(r"(?:tanks?|vessels?|cutters?|junks?|clippers?|crossovers?|convertibles?|liners?|galleys?|tugs?|pickups?|carriages?|"
+                            r"scooters?|barges?|cruisers?|trains?|carts?|sleds?|rockets?|drones?|orbiters?|bus(?:es)?)", re.I)
+_VEHICLE_TAGS = frozenset({"Ships", "Shipwrecks", "Sailing", "Trains", "Automobiles", "Trucks", "Buses", "Motorcycling", "Cycling", "Transport",
+                           "Aviation", "Aircraft", "Rocketry", "Spaceflight", "Military history", "Streetcars"})
+_CLASS_OF = re.compile(r"(?<![\w-])(?:class(?:es)?|types?|series|famil(?:y|ies)|range|models?|line|group|pair|generation|versions?|variants?|"
+                       r"prototypes?|makes?) of (.*)$", re.I)
+_SHIP_TITLE = re.compile(r"^(?:HMS|USS|USNS|USCGC|SS|MV|MS|RMS|HMAS|HMCS|HMNZS|HMVS|INS|SMS|HNLMS|HMT|RV|MY|PS|TSS|TSMV|HMY|ORP|KRI|HDMS|HSwMS|HTMS|JDS|JS|ROKS|BRP|TCG|HMRC|USAT|USRC|SM U)\b")
+_SHIP_WORDS = _words(r"ships?|submarine|destroyer|frigate|cruiser|battleship|corvette|gunboat|minesweeper|ironclad|aircraft carrier|torpedo boat|steamship|yacht")
+_NOT_A_SHIPWRECK = _words(r"sinking|wreck|disaster|loss|shipwrecks")
+_CLASS_TITLE = re.compile(r"\bclass(?: \w+)?$|\bclass\b", re.I)
+
+_RAIL = (r"rail(?:way|road)?|train|metro|subway|underground|tram(?:way)?|streetcar|bus|light rail|rapid transit|commuter rail|monorail|MRT|LRT|MTR|"
+         r"S-Bahn|U-Bahn|SkyTrain|elevated|transit|funicular|Amtrak|BART|coach|trolleybus|cable car|ferry|passenger|freight")
+_TRANSPORT = _things(
+    rf"(?:{_RAIL}|interchange) (?:stations?|stops?|halts?|terminals?|terminus|depots?|yards?|junctions?|lines?|systems?|networks?|routes?|interchanges?|"
+    r"tunnels?|bridges?|viaducts?|crossings?|corridors?|hubs?|tracks?)|"
+    r"(?:cruise|shipping|container|cargo|airport|transport(?:ation)?|intermodal) (?:terminals?|hubs?|interchanges?)|marshalling yards?|"
+    r"(?:\w+ )?airports?|aerodromes?|airfields?|airstrips?|air ?bases?|(?:royal |united states )?air force (?:bases?|stations?)|naval air stations?|heliports?|helipads?|"
+    r"spaceports?|cosmodromes?|runways?|(?:rocket )?launch (?:sites?|pads?|complex(?:es)?)|"
+    r"railways?|railroads?|tramways?|funiculars?|monorails?|aerial (?:tramways?|lifts?)|gondola lifts?|cableways?|cable cars?|rail(?:way)? links?|trolley systems?|"
+    r"light stations?|truck stops?|rapid transit|bus rapid transit|"
+    r"(?:rail)?roads?|streets?|avenues?|boulevards?|(?:\w+ )?highways?|motorways?|freeways?|expressways?|parkways?|turnpikes?|autobahn|autostrada|"
+    r"thoroughfares?|bypass(?:es)?|roundabouts?|(?:road|highway|motorway|freeway) (?:junctions?|interchanges?|tunnels?|bridges?|systems?|networks?)|"
+    r"(?:state|regional|national|provincial|county|bus|numbered|U\.?S\.?|territorial) routes?|interstates?|cycleways?|bikeways?|"
+    r"(?:foot|draw|rail|road|sky)?bridges?|viaducts?|overpass(?:es)?|causeways?|tunnels?|car parks?|parking (?:lots?|garages?)|"
+    r"(?:sea)?ports?|harbou?rs?|marinas?|docks?|dockyards?|piers?|wharf|wharves|quays?|jett(?:y|ies)|"
+    r"lighthouses?|(?:railway|train|road|bus|tram) sheds?|toll plazas?|(?:rest|service) areas?",
+    r"and|or|that|which|linking|connecting|serving|served|carrying|crossing|running|spanning|over|operated|operating|built|opened|closed|formerly|"
+    r"network|system|project|complex|proposed|under|on|owned|used|designated|suitable|encircling")
+_NOT_TRANSPORT = _words(r"museums?|compan(?:y|ies)|operators?|ports? of entry|"
+                        r"(?:natural|land|dental|card|water|supply|sewage|utility|accelerator|smuggling|wind|hardware|video|network|device|medical|implanted|"
+                        r"broadcast|usb|serial|parallel|computer|software) (?:bridges?|harbou?rs?|tunnels?|ports?|service areas?)")
+_TRANSPORT_TAGS = frozenset({"Trains", "Stations", "Rapid transit", "Buses", "London Transport", "Streetcars", "Bridges and Tunnels", "Bridges", "Highways",
+                             "U.S. Roads", "Australian Roads", "Canada Roads", "UK Roads", "Aviation", "Airports", "Lighthouses", "Transport"})
+_NO_MOVING_TAGS = frozenset({"Computing", "Electronics", "Computer hardware", "Finance & Investment", "Finance"})
+_STATION = _things(r"(?:\w+ )?(?:stations?|stops?)")
+_ABOUT_TRANSPORT = _words(r"history|museums?|compan(?:y|ies)|accidents?|proposals?|disaster|architecture|economy|list|act|strike|workers?|union")
+_STATION_TAGS = frozenset({"Trains", "Stations", "Rapid transit", "Buses", "London Transport"})
+_PART_OF = re.compile(r"^(?:former |proposed )?(?:one of (?:the |two |three |several )?(?=\w)|(?:sections?|parts?|segments?|portions?|stretch|set|series|pair|group|network) of )", re.I)
+
+
+def _moves(title: str, desc: str, tags) -> str:
+    """"aircraft", "vehicle", "transport" or "": never a maker, operator, crew or part of one."""
+    if (title.startswith(("List of ", "Lists of ")) or tags & _WORK_TAGS or _WORK.search(desc) or _WORK_TITLE.search(title)
+            or _SHOW.search(desc) or tags & _NO_MOVING_TAGS):
+        return ""
+    name = _PARENS.sub("", title).strip()
+    if tags & {"Spaceflight", "Rocketry"} and _SPACE_NOTE.search(title):
+        return "aircraft"
+    text = _PARENS.sub("", desc).strip()
+    if not text:
+        if "Ships" in tags and _SHIP_TITLE.search(title) or "Trains" in tags and _CLASS_TITLE.search(title):
+            return "vehicle"
+        if "Ships" in tags and _SHIP_WORDS.search(name) and not _NOT_A_SHIPWRECK.search(name):
+            return "vehicle"
+        if "Aviation" in tags and _AIRCRAFT_HEAD.search(name):
+            return "aircraft"
+        if not tags & _TRANSPORT_TAGS or _ABOUT_TRANSPORT.search(name):
+            return ""
+        return "transport" if _TRANSPORT.search(name) or (tags & _STATION_TAGS and _STATION.search(name)) else ""
+    if tags & _VEHICLE_TAGS | tags & _TRANSPORT_TAGS:           # the article about the idea: "Submarine", "Bus station"
+        for kind, pattern in (("aircraft", _AIRCRAFT_HEAD), ("vehicle", _VEHICLE_HEAD), ("transport", _TRANSPORT)):
+            if pattern.fullmatch(name):
+                return kind
+    subject = _subject(text)
+    heads = [_HEAD.split(subject, maxsplit=1)[0]]
+    if m := _CLASS_OF.search(subject):
+        heads.append(_HEAD.split(m.group(1), maxsplit=1)[0])
+    odd = _NOT_REAL.search(subject) or _OBJECT.search(subject)
+    for head in () if odd else heads:
+        if "Spaceflight" in tags and _IN_SPACE.search(head) or "Aviation" in tags and _IN_AIR.search(head):
+            return "aircraft"
+        for kind, pattern in (("aircraft", _AIRCRAFT_HEAD), ("vehicle", _VEHICLE_HEAD)):
+            m = pattern.search(head)
+            if m and (tags & _VEHICLE_TAGS or not _MAYBE_VEHICLE.fullmatch(m.group(0).split()[-1])):
+                if m.group(0).lower().endswith(("rocket", "rockets")) and _WEAPON.search(subject):
+                    return ""
+                return "aircraft" if kind == "vehicle" and _TO_FLY.search(text) else kind
+    subject = _subject(_PART_OF.sub("", text))
+    head = _HEAD.split(subject, maxsplit=1)[0]
+    if _NOT_TRANSPORT.search(subject) or tags & {"Medicine", "Physics"}:
+        return ""
+    first, *more = re.split(r"\sand\s", head)
+    if more and not _TRANSPORT.search(first) and any(p.search(first) for _, _, ps, _ in _THEMES for p in ps):
+        return ""                       # "Dam and causeway"
+    if _TRANSPORT.search(head) or (tags & _STATION_TAGS and _STATION.search(head)):
+        return "transport"
+    return ""
+
+
+def _flies(title: str, desc: str, tags) -> bool:
+    """An animal that flies: birds, bats and insects, but no penguins or fleas."""
+    text = _NOT_ITSELF.split(_subject(desc), maxsplit=1)[0]
+    if _FLIGHTLESS.search(f"{_PARENS.sub('', title)} | {text}"):
+        return False
+    if re.search(r"\bbats?$", title, re.I):
+        return True
+    m = _ANY_CREATURE.search(text)              # the first animal named; of "game birds" and "spider wasps" the last word
+    while m and (n := _ANY_CREATURE.match(text, m.end() + 1)):
+        m = n
+    if m and not (m.group(0).lower().startswith("mammal") or tags & _FLYING_TAGS and m.group(0).lower().startswith("animal")):
+        return bool(_FLYING.fullmatch(m.group(0)))
+    return bool(tags & _FLYING_TAGS)
+
+
 def classify(entry: Mapping | None) -> Affinity:
-    """The Magic color(s) of one record entry, and whether it is about a person, an animal or an event.
+    """The Magic color(s) of one record entry, and what kind of thing it is about (KINDS).
     Pure; cheap enough for a whole collection."""
     if not entry:
         return _NONE
     title, desc = entry.get("t") or "", entry.get("d") or ""
     # "Murder of ..." has the Biography tag as well, but not a birth year
     event = _is_event(title, desc) and not _BORN.search(desc)
+    projects = {t.split("/", 1)[0] for t in entry.get("p") or ()}
+    if (event and re.match(r"(?:\w+ )?shipwreck\b", desc, re.I) and ("Ships" in projects or _SHIP_TITLE.search(title))
+            and not _NOT_A_SHIPWRECK.search(title)):
+        return Affinity(kind="vehicle")
     a = _colors(entry, event)
-    kind = "event" if event else a.kind or _living(title, desc, {t.split("/", 1)[0] for t in entry.get("p") or ()})
+    tags = {t.split("/", 1)[0] for t in entry.get("p") or ()}
+    kind = "event" if event else a.kind or _living(title, desc, tags)
+    if kind == "person" and not a.kind and (moves := _moves(title, desc, tags)) in ("aircraft", "vehicle"):
+        kind = moves                    # "Family of utility helicopters"
+    if kind == "animal" and _flies(title, desc, tags):
+        kind = "flyer"
+    if not kind:
+        kind = "town" if _is_town(title, desc, tags) else _moves(title, desc, tags)
+    if kind in _COLORLESS_KINDS:
+        return Affinity(kind=kind)
     return replace(a, kind=kind) if kind != a.kind else a
 
 
@@ -960,7 +1214,7 @@ def tag_stats(cache: Path, lang: str, cards: Iterable, has_art: Callable[[int], 
     An article with two colors counts in both. has_art(id) overrides the cards' own art path."""
     affinities = load_affinities(cache, lang)
     out = {"total": 0, "looked_up": 0, "not_looked_up": 0, "people": 0, "no_color": 0,
-           "kinds": {"person": 0, "animal": 0, "event": 0},
+           "kinds": dict.fromkeys(KINDS, 0),
            "colors": {c: {"exact": 0, "exact_art": 0, "wider": 0, "wider_art": 0} for c in COLORS}}
     seen = set()
     for card in cards:
@@ -1000,6 +1254,8 @@ def describe_card(entry: Mapping | None, affinity: Affinity | None = None) -> li
     lines.append("Tags: " + (", ".join(entry.get("p") or ()) or "none"))
     if a.people:
         lines.append("Color: none (about a person)")
+    elif a.kind in _COLORLESS_KINDS:
+        lines.append(f"Color: none (about {KINDS[a.kind][0]})")
     elif not a.colors:
         lines.append("Color: none (no theme matches)")
     else:
@@ -1009,9 +1265,7 @@ def describe_card(entry: Mapping | None, affinity: Affinity | None = None) -> li
             prefix = f"Why {COLOR_NAMES[c]}: " if len(a.colors) > 1 else "Why: "
             lines.append(prefix + "; ".join(a.reasons.get(c, ())))
     if a.kind:
-        lines.append({"person": "About a person: only goes on creature cards",
-                      "animal": "About an animal: only goes on creature cards",
-                      "event": "About an event: only goes on instants and sorceries"}[a.kind])
+        lines.append("About {}: only goes on {}".format(*KINDS[a.kind]))
     if entry.get("gone"):
         lines.append("The article no longer exists on Wikipedia.")
     return lines
