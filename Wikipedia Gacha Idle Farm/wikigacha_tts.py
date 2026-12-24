@@ -191,7 +191,8 @@ def cmd_watch(a) -> int:
     from wgtts.ttscli import TTS
     try:
         watch(TTS(), _pipeline_opts(a), log=progress.log,
-              players=None if a.no_imports else _player_opts(a), tag_lookup=not a.no_tag_lookup)
+              players=None if a.no_imports else _player_opts(a), tag_lookup=not a.no_tag_lookup,
+              only_skinner=a.only_skinner or None)
     except KeyboardInterrupt:
         progress.console.clear_status()
         print("\nStopped watching. (The in-game button now skins Magic decks and imports collections only "
@@ -298,11 +299,11 @@ def _tags_stats(a) -> int:
     print()
     for r in rows:
         print(r[0].ljust(w[0]) + "".join("  " + r[i].rjust(w[i]) for i in range(1, 5)))
-    print(f"\nNo color: {st['no_color']:,}; about one person (never a color): {st['people']:,}. "
+    print(f"\nNo color: {st['no_color']:,}; about a person without a color: {st['people']:,}. "
           "A card that suits two colors equally counts in both.")
-    print("\nSome articles only go on some cards (see FILTERS.md):")
+    print("\nWhich cards they go on (see FILTERS.md):")
     for kind, (about, where) in wikitags.KINDS.items():
-        print(f"  {st['kinds'][kind]:>6,}  about {about}: only on {where}")
+        print(f"  {st['kinds'][kind]:>6,}  about {about}: {'first' if kind in wikitags.SOFT_KINDS else 'only'} on {where}")
     return 0
 
 

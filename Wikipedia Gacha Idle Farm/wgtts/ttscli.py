@@ -65,6 +65,9 @@ def _classify(code: str, message: str, env: dict | None) -> TTSError:
     low = (code + " " + message).lower()
     if code == "lua_error":
         return LuaError(message.strip(), code, env)
+    if code == "not_ready":         # also "Wait for a connected session and local player."
+        return TTSNotReady(f"Tabletop Simulator has no table loaded ({message.strip() or code}). "
+                           "Load or host a game first.", code, env)
     if "config" in code or "connect" in low or "refused" in low or "not running" in low \
             or "no instance" in low or "unreachable" in low:
         return TTSNotRunning(f"Tabletop Simulator is not reachable ({message.strip() or code}). "
@@ -105,10 +108,18 @@ class TTS:
                 return self._run_once(args, timeout, stdin, poll_until)
             except TTSNotReady as e:
                 msg = str(e).lower()
-                if e.code == "not_ready" and "loading" in msg and time.monotonic() < deadline:
+                if e.code == "not_ready" and time.monotonic() < deadline and (
+                        "loading" in msg or "connected session" in msg and self._between_tables()):
                     time.sleep(1.0)
                     continue
                 raise
+
+    def _between_tables(self) -> bool:
+        """A table is up or coming up, so "wait for a connected session" will pass by itself."""
+        try:
+            return (self._run_once(["status"], 10, None, None) or {}).get("phase") in ("connecting", "loading", "ready")
+        except TTSError:
+            return False
 
     def _run_once(self, args: list[str], timeout: int | None, stdin: str | None,
                   poll_until: float | None) -> dict:

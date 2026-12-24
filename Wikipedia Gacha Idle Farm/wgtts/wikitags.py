@@ -462,14 +462,17 @@ KINDS = {"person": ("a person", "creature cards"), "animal": ("an animal", "crea
          "flyer": ("a bird, bug or other flying animal", "cards with flying"),
          "aircraft": ("an aircraft or spacecraft", "cards with flying"), "vehicle": ("a vehicle", "Vehicle cards"),
          "event": ("an event", "instants and sorceries"), "town": ("a town or municipality", "lands"),
-         "transport": ("a place of transportation", "colorless lands")}
-_COLORLESS_KINDS = frozenset({"town", "transport", "vehicle", "aircraft"})      # these never have a color
+         "transport": ("a place of transportation", "colorless lands"), "song": ("a song or album", "instants and sorceries"),
+         "story": ("a film, show, book or game", "enchantments"), "building": ("a building", "lands"),
+         "gear": ("a weapon or clothing", "Equipment and other artifacts"), "object": ("an object, food or artwork", "artifacts")}
+SOFT_KINDS = frozenset({"story", "building", "gear", "object"})     # those cards only get them first; any card may
+_COLORLESS_KINDS = frozenset({"town", "transport", "vehicle", "aircraft", "event", "song"})      # these never have a color
 
 
 @dataclass(frozen=True)
 class Affinity:
     colors: dict[str, Score] = field(default_factory=dict)      # the article's color(s); several: a tie
-    people: bool = False                                        # about a person: never has a color
+    people: bool = False                                        # about one person: only their job gives a color
     reasons: dict[str, tuple[str, ...]] = field(default_factory=dict)    # color -> why
     kind: str = ""                                              # one of KINDS: which cards may get it
 
@@ -562,7 +565,7 @@ _THEMES: tuple[tuple[str, int, tuple[re.Pattern, ...], frozenset], ...] = (
     ("W", WIDER, (
         _things(r"(?<!tennis )(?<!food )(?<!basketball )courts?|courthouses?|(?:\w+ )?laws?|legislatures?|"
                 r"legislative (?:sessions?|bod(?:y|ies)|assembl(?:y|ies)|chambers?)|parliaments?|legislation|statutes?|"
-                r"constitutions?|legal (?:cases?|terms?|concepts?|doctrines?)|acts? of (?:the )?[\w ]*(?:parliament|congress)|"
+                r"constitutions?|treat(?:y|ies)|legal (?:cases?|terms?|concepts?|doctrines?)|acts? of (?:the )?[\w ]*(?:parliament|congress)|"
                 r"castles?|forts?|fortress(?:es)?|fortifications?|citadels?|hospitals?|health clinics?"),),
      frozenset({"Law", "Indian Law", "U.S. Supreme Court cases", "United States courts and judges",
                 "Scottish Castles", "Hospitals"})),
@@ -658,7 +661,8 @@ _WAR_WORDS = _words(r"battles?|wars?|sieges?|revolts?|rebellions?|uprisings?|cam
                     r"insurgency|skirmish|raid|crusades?")
 _NOT_A_WAR = _words(r"(?:war|campaign|battle)[\w ]* (?:medals?|ships?|memorials?|museums?|films?|stars?|ribbons?)|"
                     r"medals?|ships?|destroyers?|regiments?|battalions?|squadrons?|units?|aircraft|rifles?|weapons?|"
-                    r"command|authority|army|officers?|air forces?")
+                    r"command|authority|army|officers?|air forces?|treat(?:y|ies)|armistices?|geneva conventions?")
+_TREATY = _words(r"treat(?:y|ies)|armistices?|peace (?:agreements?|accords?)|geneva conventions?")
 
 _PLACE_TAGS = frozenset({"Cities", "Villages"})
 _PLACE = re.compile(r"^(.*?\b(?:village|town|city|commune|comune|municipality|suburb|neighbou?rhood|district|hamlet|"
@@ -667,7 +671,8 @@ _PLACE = re.compile(r"^(.*?\b(?:village|town|city|commune|comune|municipality|su
 _TOWN = re.compile(r"\b(?:village|town|city|commune|comune|municipality|suburb|neighbou?rhood|hamlet|settlement|"
                    r"township|unincorporated community|census-designated place|county seat)\s*(?:$|,)", re.I)
 _CUT = re.compile(r"\s(?:in|near|at|on|along|within|from|by|around|off|during|inside|outside|under|"
-                  r"through|across|between|based|located|situated|endemic|native|found|above|overlooking|surrounding)\s", re.I)
+                  r"through|across|between|based|located|situated|endemic|native|found|above|overlooking|surrounding|"
+                  r"(?:[ns][ew]?|[ew]|(?:north|south)(?:[- ]?(?:east|west))?|east|west)(?= of ))\s", re.I)
 _PARENS = re.compile(r"\s*\([^)]*\)")
 
 _BORN = re.compile(r"\b(?:born|died)\s+(?:c\.\s*|in\s+)?(?:\w+\s+){0,2}\d{3,4}\b|\((?:b|d|fl|r)\.\s", re.I)
@@ -708,6 +713,7 @@ _PERSON = Affinity(people=True, kind="person")
 _PEOPLE = _things(_JOB_WORDS + r"|(?:\w+ )?bands?|(?:\w+ )?duos?|(?:music(?:al)?|vocal|girl|boy|pop|ethnic|tribal|indigenous) groups?|"
                   r"(?:indigenous |native )?peoples?|(?:fictional |\w+ )?characters?|superhero(?:es)?|supervillains?|"
                   r"famil(?:y|ies)(?= (?:from|in)|$)|noble famil(?:y|ies)|dynast(?:y|ies)|clans?|superheroines?|protagonists?|"
+                  r"nymphs?|naiads?|mercenar(?:y|ies)|sp(?:y|ies)|(?:legendary|mythical|mythological|biblical|folkloric) (?:\w+ )?figures?|music collectives?|"
                   r"antagonists?|(?<!-)gods?|goddess(?:es)?|deit(?:y|ies)|demigods?|hero(?:es)?|heroines?|warriors?|seafarers?",
                   _NEXT + r"|created|appearing|featured|portrayed|played|associated")
 _NOT_PEOPLE = re.compile(r"\b(?:text|media|music|audio|video|image|source|web|record|cd|dvd|mp3|vector) (?:editor|player)|"
@@ -719,7 +725,7 @@ _CREATURES = (_ANIMALS + r"|animals?|cats?|dogs?|horses?|racehorses?|pon(?:y|ies
               r"lemurs?|marsupials?|kangaroos?|hares?|rabbits?|squirrels?|mice|mouse|rats?|shrews?|moles?|carnivorans?|"
               r"ungulates?|crocodil(?:es?|ians?)|alligators?|tortoises?|geckos?|skinks?|pterosaurs?|trilobites?|ammonites?|"
               r"octopus(?:es)?|squids?|slugs?|oysters?|clams?|mussels?|barnacles?|lobsters?|copepods?|isopods?|"
-              r"nematodes?|flatworms?|sea (?:slugs?|cucumbers?|urchins?|stars?|anemones?)|starfish|jellyfish|tunicates?|"
+              r"nematodes?|flatworms?|harvestm[ae]n|sea (?:slugs?|cucumbers?|urchins?|stars?|anemones?)|starfish|jellyfish|tunicates?|"
               r"scorpions?|centipedes?|millipedes?|ticks?|flea|fleas|mosquito(?:e?s)?|crickets?|grasshoppers?|cicadas?|"
               r"dragonfl(?:y|ies)|damselfl(?:y|ies)|weevils?|cockroach(?:es)?|termites?|aphids?|thrips|lice|louse|"
               r"herbivores?|carnivores?|omnivores?|(?:sea|water|shore|song)birds?|hominids?|felines?|canines?|"
@@ -729,7 +735,8 @@ _RANK = (r"(?:sub-?|super-?|infra-?)?(?:species|genus|genera|famil(?:y|ies)|orde
 _TAXON = _words(_RANK + r" (?:of|for)")
 _TAXON_ANIMAL = _words(_RANK + r" (?:of|for) (?:[\w-]+,? ){0,5}?(?:" + _CREATURES + r")|(?:[\w-]+ )?breeds?(?= of|$)|"
                        r"(?:" + _CREATURES + r") (?:species|breeds?)(?= |$)")
-_NO_ANIMAL = _words(_PLANTS + r"|\w*virus(?:es)?|bacteri(?:a|um)|archaea|parasitoses|diseases?|proteins?|genes?|dead|wooden")
+_NO_ANIMAL = _words(r"(?!trees?[ -](?:dwelling|living|frogs?|snakes?|kangaroos?|squirrels?|shrews?))(?:" + _PLANTS + r")" + r"|\w*virus(?:es)?|bacteri(?:a|um)|archaea|parasitoses|diseases?|proteins?|genes?|dead|wooden|"
+                   r"shaped|resembling|cand(?:y|ies)|spiced|fried|roast(?:ed)?|grilled|smoked|braised|cooked|dish(?:es)?")
 _ANIMAL = _things(_CREATURES, _NEXT + r"|common|popular|kept|raised|noted")
 _ANIMAL_TAGS = frozenset({"Animals", "Birds", "Mammals", "Fishes", "Aquarium Fishes", "Insects", "Lepidoptera", "Beetles",
                           "Spiders", "Gastropods", "Bivalves", "Cephalopods", "Amphibians and Reptiles", "Turtles", "Sharks",
@@ -751,9 +758,173 @@ def _subject(desc: str) -> str:
 
 
 def _is_person(desc: str, tags) -> bool:
+    head = _HEAD.split(_subject(desc), maxsplit=1)[0]
+    if (m := _ANIMAL.search(head)) and m.end() == len(head) and "," not in head and not _JOB.search(head) \
+            and not _job(head) and not re.search(r"\b(?:loan|card|pool) sharks?$|\bmoles?$", head, re.I):
+        return False                    # "Last known Pinta Island tortoise"
     if "Biography" in tags or _BORN.search(desc):
         return True
     return bool(_LIFESPAN.search(desc) and _JOB.search(_subject(desc)))
+
+
+# What people did gives them a color. The job named first decides ("lawyer and politician" is white); of several
+# that start at the same word the longest wins ("chess player"). "" has no color on purpose: leaders, and artists
+# and performers (undecided so far). FILTERS.md lists these groups: keep it up to date.
+_FAITHS = (r"methodist|baptist|lutheran|presbyterian|unitarian|universalist|anglican|episcopal(?:ian)?|protestant|christian|"
+           r"congregational(?:ist)?|calvinist|reformed|pentecostal|evangelical|adventist|mormon|nonconformist|church|puritan|quaker")
+_SPORTS = (r"football|soccer|rugby|cricket|hockey|basketball|baseball|softball|volleyball|handball|tennis|golf|lacrosse|netball|"
+           r"athletics|track and field|swimming|cycling|boxing|wrestling|gymnastics|racing|motorsport|skiing|skating|bowls|"
+           r"kabaddi|futsal|padel|pickleball|bandy|snooker|billiards|pool|darts|floorball|goalball|boccia|croquet|shinty|p[eé]tanque|sepak takraw|pelota|"
+           r"taekwondo|kung fu|aikido|badminton|squash|table tennis|water polo|polo|hurling|camogie|curling|rowing|fencing|judo|karate|sports?|olympic")
+_JOBS: tuple[tuple[str, str], ...] = (
+    ("W", r"lawyers?|attorneys?(?![ -]general)|barristers?|solicitors?(?![ -]general)|jurists?|judges?|magistrates?|prosecutors?|notary|"
+          r"legal (?:scholars?|experts?)|(?:chief|associate|(?:supreme |high )?court) justices?|justices?(?=$|,| and)|public defenders?|(?:king|queen)['’]s counsel|"
+          r"police(?:man|woman| (?:officers?|chief|commissioner|inspector|detective))|detectives?(?! (?:writer|novelist|fiction|story))|sheriff|firefighters?|lawm[ae]n|(?:fbi|dea) (?:special )?agents?|u\.?s\.? marshals?|coroners?|"
+          r"clerg(?:y|yman|ymen|ywoman)|(?:arch|prince )?bishops?|cardinals?|popes?|antipope|priest(?:s|ess)?|deacon|vicar|curate|rectors?(?= )|"
+          r"prelates?|abbots?|abbess|monks?|nuns?|friars?|pastors?|preachers?|(?:tele|tel)?evangelists?|clerics?|patriarchs?|muftis?|jesuits?(?=$|,| and)|apostles?|canons?(?=$|,| and)|zen masters?|reverend|chaplain|missionar(?:y|ies)|"
+          r"rabbis?|imams?|ayatollah|mullah|lamas?|gurus?|saints?|martyrs?|theologians?|(?:religious|spiritual|islamic|muslim|buddhist|hindu|zen|sufi|hasidic|torah|dharma|bible) (?:leaders?|teachers?|scholars?)|"
+          rf"(?:{_FAITHS}) (?:ministers?|leaders?)|ministers? of religion|religious sister|prophets?|swami|mystics?|"
+          r"soldiers?|(?:military|army|naval|navy|air force|marine corps|marines?|cavalry|infantry|artillery|coast guard|militia|"
+          r"staff|warrant|flying|law enforcement|submarine|raf|u[ -]boat|luftwaffe|wehrmacht) (?:officers?|personnel|commanders?|aviators?|captains?|pilots?|sailors?)|\w+(?:ish|ian|an|ese|ch) officers?|"
+          r"generals?(?![ -](?:manager|secretary|practitioner|contractor|counsel|director))|(?:major|brigadier|lieutenant)[ -]generals?|"
+          r"(?:vice |rear )?admirals?|colonels?|field marshals?|brigadiers?|sergeants?|lieutenants?|commanders?|marines?(?=$|,| (?:and|who)\b)|condottier[oi]|mercenar(?:y|ies)|centurions?|conquistadors?|"
+          r"warlords?|warriors?|gladiators?|airm[ae]n|navy seals?|green berets?|commandos?|test pilots?|"
+          r"samurai|swordsm[ae]n|knights?|crusaders?|paratroopers?|snipers?|fighter pilots?|fighter aces?|flying aces?|(?:war )?veterans?|resistance fighters?|"
+          r"(?:medal of honor|victoria cross) recipients?|"
+          r"physicians?|doctors?(?= |$|,)|(?<!tree )\w*surgeons?|nurses?|midwi(?:fe|ves)|dentists?|psychiatrists?|pa?ediatricians?|"
+          r"pharmacists?|paramedics?|general practitioners?|veterinarians?|obstetricians?|(?:neur|cardi|onc|gyna?ec|dermat|ophthalm|path|epidemi|ur|endocrin|nephr|gastroenter|rheumat|immun|hemat|haemat|pulmon|"
+          r"radi|an(?:a)?esthesi)ologists?|medical (?:doctors?|researchers?)|healers?|physiotherapists?|osteopaths?|chiropractors?|orthop(?:a)?edists?|apothecar(?:y|ies)"),
+    ("U", r"\w*scientists?|\w*physicists?|\w*chemists?|mathematicians?|statisticians?|astronomers?|naturalists?|botanists?|"
+          r"(?!astr|cosmet|mix)\w+ologists?|geneticists?|geographers?|cartographers?|economists?|\w*historians?|philosophers?|"
+          r"scholars?|academics?|professors?|researchers?|lecturers?|teachers?|educators?|educationists?|educationalists?|schoolteachers?|"
+          r"headmasters?|headteachers?|schoolmasters?|university presidents?|librarians?|archivists?|curators?|linguists?|philologists?|lexicographers?|grammarians?|orientalists?|"
+          r"classicists?|theorists?|logicians?|polymaths?|folklorists?|demographers?|metallurgists?|encyclop(?:a)?edists?|ethicists?|codebreakers?|intellectuals?|antiquar(?:y|ian|ians)|"
+          r"engineers?|inventors?|architects?|programmers?|(?:software|video game|game) developers?|(?:aircraft|engine|locomotive|ship|software) designers?|computer (?:scientists?|programmers?|engineers?|pioneers?)|cryptographers?|cryptanalysts?|"
+          r"astronauts?|cosmonauts?|taikonauts?|surveyors?|"
+          r"writers?|authors?|novelists?|poets?|poetess|essayists?|playwrights?|dramatists?|journalists?|columnists?|correspondents?|"
+          r"editors?|translators?|critics?|biographers?|diarists?|chroniclers?|publicists?|memoirists?|\w*journalists?|reporters?|sportswriters?|bloggers?|ghostwriters?|newsreaders?|news anchors?|"
+          r"(?:chess|go|shogi|checkers|draughts|xiangqi) (?:players?|masters?|grandmasters?)|chess \w+"),
+    ("B", r"criminals?|war criminals?|murderers?|(?:serial |spree |mass |contract )?killers?|mass murderers?|hitm[ae]n|assassins?|"
+          r"gangsters?|mobsters?|mafiosi|mafioso|mob boss|(?:crime|drug|mafia) (?:boss|lords?|kingpin|famil(?:y|ies)|figures?)|"
+          r"drug (?:dealers?|traffickers?|smugglers?)|smugglers?|bootleggers?|drug runners?|kidnappers?|rapists?|sex offenders?|arsonists?|poisoners?|"
+          r"pirates?|privateers?|buccaneers?|corsairs?|outlaws?|bandits?|highwaym[ae]n|bank robbers?|robbers?|thie(?:f|ves)|burglars?|"
+          r"fraudsters?|swindlers?|con (?:artist|m[ae]n)|confidence tricksters?|forgers?|counterfeiters?|impostors?|"
+          r"spy|spies|double agents?|secret agents?|intelligence (?:officers?|agents?|operatives?)|spymasters?|(?:cia|kgb|gru|nkvd|mi5|mi6|mossad|stasi|undercover) (?:officers?|agents?|operatives?|spy)|"
+          r"bushrangers?|racketeers?|embezzlers?|money launderers?|hijackers?|(?:human|sex) traffickers?|yakuza(?: \w+)?|spree shooters?|mass shooters?|hangm[ae]n|"
+          r"(?:nazi )?concentration camp (?:guards?|commandants?|officers?)|"
+          r"terrorists?|cult leaders?|occultists?|witch(?:es)?|sorcerers?|sorceress(?:es)?|necromancers?|warlocks?|vampires?|demons?|"
+          r"(?:super)?villain(?:s|ess)?|executioners?|slave (?:traders?|owners?)|slavers?|ss[- ](?:officers?|doctors?|physicians?|guards?|commanders?|members?|functionar(?:y|ies)|\w*führer)|"
+          r"(?:nazi|gestapo) (?:officers?|officials?|war criminals?|doctors?|physicians?|collaborators?|spy|agents?)|"
+          r"business ?(?:m[ae]n|wom[ae]n|persons?|people|executives?|magnates?|owners?|leaders?)|entrepreneurs?|industrialists?|merchants?|bankers?|"
+          r"financiers?|investors?|tycoons?|(?:\w+ )?magnates?|venture capitalists?|hedge fund managers?|(?:\w+ )?proprietors?|restaurateurs?|hoteliers?|publishers?|"
+          r"(?:\w+ )?traders?|ship ?owners?|brewers?|(?:\w+ )?manufacturers?|"
+          rf"(?!(?:{_SPORTS}) )(?:\w+ )?executives?|chief executives?(?: officer)?|ceo|property developers?|real estate developers?|(?:stock|art|arms) (?:brokers?|dealers?)|stockbrokers?|billionaires?"),
+    ("G", r"\w*(?:foot|basket|base|hand|volley|net|soft)ballers?|cricketers?|athletes?|sports?(?:m[ae]n|wom[ae]n|persons?|people)|"
+          r"matadors?|bullfighters?|toreros?|windsurfers?|skydivers?|luchador(?:as?|es)?|mountain bikers?|ice dancers?|(?:ufc|mma) fighters?|orienteers?|"
+          r"(?:bull|rodeo|horse) riders?|racehorse trainers?|horse trainers?|olympic (?:champions?|(?:gold |silver |bronze )?medall?ists?)|"
+          r"merchant (?:navy|marine|seam[ae]n|mariners?|sailors?)(?: \w+)?|"
+          r"olympians?|paralympians?|(?:runners?|sprinters?|hurdlers?|jumpers?|throwers?|putters?|vaulters?)|shot[ -]putters?|"
+          r"race ?walkers?|decathletes?|heptathletes?|triathletes?|biathletes?|pentathletes?|swimmers?|divers?|rowers?|canoeists?|kayakers?|"
+          r"hurlers?|sailors?|yachtsm[ae]n|surfers?|cyclists?|boxers?|kickboxers?|wrestlers?|sumo \w+|judokas?|karatekas?|martial artists?|mixed martial artists?|"
+          r"fencers?|archers?|weightlifters?|powerlifters?|bodybuilders?|strongm[ae]n|gymnasts?|golfers?|jockeys?|equestrians?|"
+          r"(?:\w+ )?skaters?|skateboarders?|\w*skiers?|snowboarders?|lugers?|bobsledders?|curlers?|bowlers?|snooker \w+|darts? \w+|"
+          r"(?:sports?|sport) shooters?|(?:racing|race car|rally|racecar|formula one|nascar|stock car) drivers?|drag racers?|\w* ?racers?|(?:motorcycle|speedway|motocross|bmx) (?:\w+ )?riders?|"
+          r"(?:quarter|full|half|corner|running |defensive |line)[ -]?backs?|linebackers?|tight ends?|place ?kickers?|punters?|(?:defensive|offensive) (?:ends?|tackles?|linem[ae]n|guards?)|"
+          r"shortstops?|(?:first|second|third) basem[ae]n|(?:point|shooting) guards?|(?:power|small) forwards?|wicket[ -]?keepers?|batsm[ae]n|wide receivers?|pitchers?|catchers?|outfielders?|infielders?|goalkeepers?|goaltenders?|"
+          rf"(?:{_SPORTS}) (?:\w+ ){{0,2}}?(?:players?|coach(?:es)?|managers?|umpires?|referees?|officials?|executives?|administrators?|trainers?|captains?|practitioners?|competitors?|forwards?|defenders?|midfielders?|defencem[ae]n|defensem[ae]n|wingers?|strikers?|centres?|centers?|hookers?|props?|locks?|safety|kickers?|guards?)|"
+          r"coach(?:es)?|referees?|umpires?|wushu practitioners?|"
+          r"(?:polar )?explorers?|adventurers?|navigators?|mountaineers?|(?:rock |mountain )?climbers?|alpinists?|mountain guides?|hikers?|"
+          r"farmers?|ranchers?|planters?|gardeners?|horticultur(?:al)?ists?|horticulturalists?|agronomists?|foresters?|agricultural (?:workers?|labou?rers?)|winemakers?|beekeepers?|"
+          r"fisherm[ae]n|hunters?|trappers?|frontiersm[ae]n|cowboys?|conservationists?|environmentalists?|park rangers?|zookeepers?|falconers?|whalers?|anglers?|shepherds?|lumberjacks?|mountain m[ae]n|tree surgeons?"),
+    ("", r"politicians?|politic\w+ (?:leaders?|figures?|activists?|advis[eo]rs?|consultants?|strategists?|operatives?)|states(?:man|men|woman|person)|presidents?|vice[ -]presidents?|"
+         r"(?:\w+ )?ministers?|premiers?|chancellors?|governors?(?:[ -]general)?|lieutenant[ -]governors?|mayors?|mayoress|senators?|congress(?:man|woman)|councill?ors?|legislators?|"
+         r"members? of (?:the )?(?:\w+ )?(?:parliament|congress|legislature)|parliamentarians?|"
+         r"kings?|queens?|emperors?|empress(?:es)?|monarchs?|sovereigns?|pharaohs?|sultans?|sultana|caliphs?|shahs?|khans?|tsars?|tsarina|maharajas?|rajas?|"
+         r"emirs?|sheikhs?|rulers?|regents?|viceroys?|princes?|princess(?:es)?|dukes?|duchess(?:es)?|earls?|counts?|countess(?:es)?|barons?|baroness(?:es)?|"
+         r"baronets?|viscounts?|viscountess|marquess|margraves?|landgraves?|nobles?|noble(?:man|men|woman|women)|aristocrats?|peers?|peeress|lords?|royalty|"
+         r"dictators?|(?:\w+ )?leaders?|chieftains?|(?:tribal |paramount )chiefs?|revolutionar(?:y|ies)|activists?|suffragettes?|suffragists?|"
+         r"trade unionists?|(?:union|labou?r) (?:leaders?|organi[sz]ers?)|diplomats?|ambassadors?|consuls?|envoys?|(?:colonial |public )?administrators?|"
+         r"civil servants?|(?:government )?officials?|bureaucrats?|(?:attorney|solicitor|governor|consul|director|secretary|postmaster|surgeon|auditor|inspector)[ -]generals?|"
+         r"secretar(?:y|ies)|first lady|consorts?|courtiers?|"
+         r"actors?|actress(?:es)?|(?:\w+ )?(?:directors?|producers?)|filmmakers?|(?:film|sound|music|video) editors?|screenwriters?|cinematographers?|animators?|comedians?|entertainers?|"
+         r"(?:\w+ )?presenters?|(?:\w+ )?broadcasters?|\w*casters?|(?:\w+ )?commentators?|(?:\w+ )?announcers?|(?:television|tv|reality|talent show) judges?|television personalit(?:y|ies)|(?:\w+ )?personalit(?:y|ies)|youtubers?|influencers?|(?:disc |radio )jockeys?|djs?|"
+         r"singers?|rappers?|musicians?|songwriters?|composers?|lyricists?|conductors?|(?:sound|audio|recording|mixing|mastering) engineers?|instrumentalists?|"
+         r"(?:guitar|bass|piano|violin|cello|drum|trumpet|horn|saxophone|harp|flute|organ|banjo|sitar|tabla|keyboard|double bass|harmonica|tuba|trombone|clarinet|oboe|bassoon|viola|lute|fiddle|accordion|percussion|pipa|koto|erhu|sarod|veena|"
+         r"bansuri|oud|mandolin|ukulele|bagpipes?|shamisen|shakuhachi|theremin|poker|bridge|"
+         r"blackjack|backgammon|e[ -]?sports?|video game|quiz|professional video game) (?:players?|personalit(?:y|ies))|"
+         r"(?:music(?:al)?|theatre|theater|art|film) (?:artists?|teachers?|educators?|managers?|executives?)|(?:record|television|media|film|music|radio) producers?|"
+         r"artists?|painters?|sculptors?|illustrators?|cartoonists?|(?:\w+ )?photographers?|printmakers?|engravers?|potters?|ceramicists?|(?:\w+ )?designers?|"
+         r"(?:ballet|dance|drama|acting|singing|voice|vocal|piano|violin) teachers?|(?:vocal|voice|singing|acting|dialect|drama|dance|life|dating|speech|business|executive) coach(?:es)?|"
+         r"(?:bounty|nazi|witch|vampire|demon|ghost|monster|treasure|fossil|autograph) hunters?|pirate radio \w+|dancers?|ballerinas?|choreographers?|models?|fashion \w+|(?:\w+ )?chefs?|magicians?|stunt (?:performers?|m[ae]n)|circus \w+|drag queens?|beauty (?:queens?|pageant)|"
+         r"(?:\w+ )?bands?|(?:\w+ )?duos?|(?:\w+ )?groups?"),
+)
+_JOB_COLORS = tuple((c, _words(p)) for c, p in _JOBS)
+# "Spy novelist", "criminal lawyer": the word before only says what kind.
+_KIND_OF = re.compile(r" (?:novelists?|writers?|authors?|fiction|story|radio|hunters?|historians?|scholars?|lawyers?|law|defen[sc]e|justice|"
+                      r"psychologists?|profilers?|investigators?|films?|navy|marine|seam[ae]n|mariners?|sailors?|journalists?|reporters?)\b", re.I)
+# "Murder victim", "Doctor's wife": not what they did themselves.
+_NOT_THEIR_JOB = _words(r"victims?|survivors?|suspects?|accusers?|whistleblowers?|hostages?|widows?|"
+                        r"\w+['’]s (?:wife|husband|son|daughter|mother|father|brother|sister|widow)")
+_SERVED = re.compile(r"^(?:[\w-]+ ){0,3}?(?:officers?|captain|sailors?|pilots?|aviators?|member|service(?:m[ae]n|wom[ae]n)) (?:in|of|with) (?:the )?"
+                     r"(?:[\w.'’-]+ ){0,4}?(?:army|navy|marines|marine corps|air force|coast guard|luftwaffe|wehrmacht|resistance)\b|"
+                     r"^(?:\w+ )?founder of (?:islam|buddhism|christianity|sikhism|jainism|taoism|hinduism|the bah\w+[\w'’]* faith|zoroastrianism|mormonism)\b|"
+                     r"^recipient of the (?:victoria cross|medal of honor)|^marshal of (?:france|the)\b", re.I)
+_OF_NAMES = re.compile(r"\bhall of fame\b|\bdoctors? of \w+|\barchitects? of the\b", re.I)
+_CHURCH_OF = re.compile(r"\bChurch of (?:the )?[A-Z]\w+")
+_JOB_TAGS = {"Football": "G", "American football": "G", "National Football League": "G", "College football": "G", "Baseball": "G",
+             "Basketball": "G", "Ice Hockey": "G", "Field hockey": "G", "Cricket": "G", "Rugby league": "G", "Rugby union": "G",
+             "Athletics": "G", "Running": "G", "Cycling": "G", "Swimming": "G", "Tennis": "G", "Golf": "G", "Boxing": "G",
+             "Martial arts": "G", "Mixed martial arts": "G", "Professional wrestling": "G", "Gymnastics": "G", "Figure Skating": "G",
+             "Skiing and Snowboarding": "G", "Rowing": "G", "Olympics": "G", "Mathematics": "U", "Physics": "U", "Chemistry": "U",
+             "Astronomy": "U", "Philosophy": "U", "Saints": "W"}
+_NO_PERSON = re.compile(r"^(?:topics referred to|(?:wikimedia )?disambiguation|(?:[\w-]+ ){0,2}?(?:surnames?|(?:given|family|first|last) names?)\b|"
+                        r"names?(?: list|$|,| \())", re.I)
+_TALE = _words(r"fictional|legend|legendary|legends|folklore|mythology|mythical")
+
+
+def _job(text: str) -> tuple[str, str, int] | None:
+    """(color or "", job, where it ends) of the first job named in this text; None if there is none."""
+    best = None
+    for color, pat in _JOB_COLORS:
+        for m in pat.finditer(text):
+            if color == "B" and _KIND_OF.match(text, m.end()):
+                continue
+            if best is None or (m.start(), -m.end()) < best[0]:
+                best = ((m.start(), -m.end()), (color, m.group(0).lower(), m.end()))
+            break
+    return best[1] if best else None
+
+
+def _job_text(desc: str) -> str:
+    """The part of a description that says what someone was: "Church of England priest in Kent" -> "Church priest"."""
+    text = _CHURCH_OF.sub("Church", _OF_NAMES.sub("", _PARENS.sub("", desc))).strip()
+    text = _HEAD.split(_CUT.split(text, maxsplit=1)[0], maxsplit=1)[0]
+    parts = re.split(r"(,\s*|\s+and\s+)", text)
+    return "".join(x for x in parts if not _NOT_THEIR_JOB.search(x)).replace("-", " ").strip(" ,")
+
+
+def _job_affinity(title: str, desc: str, tags, a: Affinity) -> Affinity:
+    """The color of a person, by what they did. Without a job, `a` stays as it is; gods keep their color."""
+    if a.colors and not a.people:
+        return a
+    if desc.startswith("Head of the Catholic Church"):
+        job = ("W", "pope", 0)
+    elif m := _SERVED.search(desc):
+        job = ("W", m.group(0).lower(), 0)
+    else:
+        job = _job(_job_text(desc))
+    if not job and not _NOT_THEIR_JOB.search(desc) and (m := _TITLE_NOTE.search(title)):
+        job = _job(m.group(1))
+    if job:
+        color, name, _ = job
+        return replace(a, colors={color: Score(EXACT, DESC_POINTS)} if color else {},
+                       reasons={color: ("job: " + name,)} if color else {})
+    if a.people and not _NOT_THEIR_JOB.search(desc):
+        found = {c: t for t in sorted(tags) if (c := _JOB_TAGS.get(t))}
+        if len(found) == 1:                 # nothing but a sport or a science to go by
+            (color, tag), = found.items()
+            return replace(a, colors={color: Score(WIDER, TAG_POINTS)}, reasons={color: (f"tag: {tag}",)})
+    return a
 
 
 # Things that happened (or happen, like a yearly race): these only go on instants and sorceries.
@@ -777,12 +948,12 @@ _HAPPENED = (
     r"trials?|expeditions?|voyages?|evacuations?|space ?flights?|space missions?|"
     r"conferences?|symposi(?:um|a)|(?:diplomatic|summit) meetings?|festivals?|expositions?|world'?s fairs?|exhibitions?(?! (?:cent|hall|building))|"
     r"parades?|(?:concert )?tours?|concerts?|tournaments?|championships?|(?:\w+ )?competitions?|contests?|olympics|(?:olympic|commonwealth|asian) games|"
-    r"(?:horse|auto|motor|cycling|road|sailing|endurance|foot|boat|bicycle|car|yacht) ?races?|(?:football|cricket|tennis|chess|boxing|rugby|basketball|baseball|"
-    r"hockey|college football|bowl) (?:games?|match(?:es)?)|(?:competition |championship |tournament )?seasons?")
+    r"(?:horse|auto|motor|cycling|road|sailing|endurance|foot|boat|bicycle|car|yacht|stakes|fell|ski|trail|speedway) ?races?|(?:football|lacrosse|all-star|cricket|tennis|chess|boxing|rugby|basketball|baseball|"
+    r"hockey|college football|bowl)(?: union| league)? (?:games?|match(?:es)?)|(?:competition |championship |tournament )?seasons?")
 _EVENT = _things(_HAPPENED, _NEXT + r"|results|held|hosted")
 _CONCEPT = re.compile(rf"(?:{_HAPPENED})", re.I)       # "War", "Festival": the idea, not something that happened
 _EVENTS_OF = _words(r"(?:series|waves?|string|spate|sequence|set|group) of (?:[\w-]+ ){0,3}?(?:" + _HAPPENED + r")")
-_EVENT_TITLE = re.compile(r"^\d{3,4} in |\bat the (?:\d{4} |[IVXLC]+ )|^\d{4}\b.*\b(?:Games|Cup|Open|Grand Prix|Bowl)\b", re.I)
+_EVENT_TITLE = re.compile(r"^\d{3,4} in |\bat the (?:\d{4} |[IVXLC]+ )|^\d{4}\b.*\b(?:Games|Cup|Open|Grand Prix|Bowl|Horse Show)\b|\bWorld (?:\w+ )?Championships? \d{4}\b", re.I)
 # Well-known events are often described loosely ("1789-1799 sociopolitical change in France"), but named plainly.
 _EVENT_NAME = re.compile(
     r"^(?:the )?(?:[\w'’.-]+ ){0,3}?(?:battle|siege|sinking|assassination|murder|killing|bombing|invasion|storming|burning|"
@@ -790,7 +961,10 @@ _EVENT_NAME = re.compile(
     r"^(?:the )?great (?:[\w'’-]+ )?(?:fire|famine|plague|flood) of |"
     r"\s(?:war|revolution|rebellion|uprising|revolt|mutiny|crusade|massacre|invasion|incident|disaster|crisis|plot|riots?|"
     r"protests?|earthquake|famine|pandemic|landings|trials?|conference|gold rush)$", re.I)
-_EVENT_NAME_DATED = re.compile(r"^(?:the )?(?:fall|congress|destruction|death|surrender|liberation) of ", re.I)
+_EVENT_NAME_DATED = re.compile(r"^(?:the )?(?:fall|congress|destruction|death|surrender|liberation) of |^(?:the )?(?:(?:meiji|bourbon|stuart|kenmu) restoration|(?:prague|arab|croatian|beijing|seoul) spring)$", re.I)
+# "1930 British Lions tour to New Zealand", "Athletics at the 1991 Mediterranean Games", "2016 Wollongong state by-election"
+_EVENT_YEARLY = re.compile(r"^\d{4}(?:[–-]\d{2,4})? .*\b(?:tour|by-election|election|championships?|games|cup|open|grand prix|bowl|marathon|horse show|race|final|festival)"
+                           r"(?:$| (?:to|of|in|at|for|[–-])\s)|\bat the \d{4} .*\b(?:games|olympics|championships?|cup)\b", re.I)
 _YEAR = re.compile(r"\b\d{3,4}s?\b")
 _NAMED_AFTER = _words(r"memorials?|monuments?|museums?|parks?|cemeter(?:y|ies)|sites?|buildings?|streets?|villages?|towns?|"
                       r"communit(?:y|ies)|ships?|compan(?:y|ies)|organi[sz]ations?|part(?:y|ies)|teams?|theor(?:y|ies)|concepts?|"
@@ -814,7 +988,7 @@ def _is_event(title: str, desc: str) -> bool:
         return True
     if _WORK.search(desc) or _NAMED_AFTER.search(head):
         return False
-    return bool(_EVENT_NAME.search(_PARENS.sub("", title)) or (_EVENT_NAME_DATED.search(title) and _YEAR.search(desc)))
+    return bool(_EVENT_NAME.search(_PARENS.sub("", title)) or _EVENT_YEARLY.search(title) or (_EVENT_NAME_DATED.search(title) and _YEAR.search(desc)))
 
 
 def _living(title: str, desc: str, tags) -> str:
@@ -838,7 +1012,15 @@ def _living(title: str, desc: str, tags) -> str:
     if _ANIMAL.search(head) and not _NO_ANIMAL.search(head):
         return "animal"
     if _PEOPLE.search(head) and not _NOT_PEOPLE.search(head):
+        of = re.match(r"(?:[\w-]+ ){0,2}famil(?:y|ies) of (.*)", desc, re.I)
+        if not of or _job(of.group(1)) or re.search(r"\b(?:people|descent|origin|nobility|dynasty)\b", desc):      # not "Family of operating systems"
+            return "person"
+    if re.match(r"(?:People|Persons|Citizens|Residents|Inhabitants|[A-Z]\w+(?:ans|ese|ish)) of (?:[\w-]+ ){1,3}(?:birth|descent|ancestry|origin|heritage)\b", desc):
         return "person"
+    if _TALE.search(desc) and not _WORK_TITLE.search(title):        # "Fictional detective created by ..."
+        text = _job_text(desc)
+        if (job := _job(text)) and job[2] == len(text):
+            return "person"
     if re.fullmatch(r"(?:[\w-]+ )?(?:communit(?:y|ies)|castes?)", head, re.I) and not tags & _PLACE_TAGS and (
             "Ethnic groups" in tags or re.search(r"\b(?:India|South Asia|Pakistan|Nepal|Sri Lanka|Bangladesh)\b", desc)):
         return "person"
@@ -856,7 +1038,7 @@ _TOWNS = _things(
     r"(?:populated|inhabited) places?|(?:human|urban|rural|urban-type|work|informal|squatter|former|jewish|israeli|small|dispersed) settlements?|"
     r"(?:urban|rural|dispersed rural|populated) (?:localit(?:y|ies)|areas?)|(?:unorganized|unincorporated) territor(?:y|ies)|"
     r"(?:village|town) development committees?|union councils?|local government areas?|"
-    r"municipal (?:units?|districts?|boroughs?|arrondissements?)|county seats?|county towns?|civil parish(?:es)?|municipal seats?|territorial authorit(?:y|ies)|gram panchayats?|"
+    r"municipal (?:units?|districts?|boroughs?|arrondissements?)|county seats?|county towns?|civil parish(?:es)?|municipal seats?|myeon|eup|territorial authorit(?:y|ies)|gram panchayats?|"
     r"regenc(?:y|ies)|partidos?|planning areas?|khet|tambons?|mukims?|hromadas?|corregimientos?|council areas?|hill stations?|selo|thanas?|kecamatan|"
     r"samtgemeinde|verbandsgemeinde|townlands?|special wards?|rion[ei]|(?:residential|inner[- ]city|urban) areas?|"
     r"(?:city|town|state|federal|national|provincial|regional|district|administrative|former) capitals?|kibbutz(?:im)?|moshav(?:im)?|shtetl", _TOWN_NEXT)
@@ -1072,12 +1254,138 @@ def _flies(title: str, desc: str, tags) -> bool:
     return bool(tags & _FLYING_TAGS)
 
 
+# Things people made. Songs only go on instants and sorceries, like events; the other groups are only asked for first
+# by some cards (enchantments, artifacts, lands) and may go on any card.
+_SONGS = _things(
+    r"albums?|mixtapes?|(?:cd |lead |charity |double a-side )?singles?|songs?|eps?|extended plays?|soundtracks?|film scores?|musical (?:compositions?|works?|pieces?|suites?)|"
+    r"symphon(?:y|ies)|concertos?|concerti|sonatas?|cantatas?|oratorios?|(?:string|piano|wind) (?:quartets?|quintets?|trios?)|hymns?|anthems?|(?:christmas )?carols?|"
+    r"lullab(?:y|ies)|nursery rhymes?|ballads?|requiems?|(?:tone|symphonic) poems?|symphonic fairy tales?|overtures?|waltz(?:es)?|jazz standards?|"
+    r"(?:orchestral|piano|concert|keyboard|choral|chamber|symphonic|organ|ragtime piano) (?:suites?|works?|pieces?|compositions?|overtures?|cycles?)", _NEXT + r"|recorded|released|performed|published|written|composed|sung|featuring|containing|consisting")
+_SONG_NOTE = re.compile(r"\((?:[^()]*\s)?(?:album|song|single|EP|soundtrack|mixtape|hymn)\)\s*$", re.I)
+# The idea, not one piece of music: "Hymn", "Studio album", "B-side". And what else an album can be.
+_SONG_IDEA = re.compile(r"(?:[\w-]+ ){0,2}(?:songs?|albums?|singles?|symphony|concerto|sonata|cantata|oratorio|hymn|anthem|carol|lullaby|nursery rhyme|ballad|requiem|"
+                        r"overture|waltz|extended play|mixtape|soundtrack|b-side|shanty|tone poem|string quartet|jazz standard)", re.I)
+_ONE_SONG = re.compile(r"\b\d{4}\b|\b(?:by|from)\b", re.I)
+_NOT_SONG = _words(r"albums? for|(?:photo|photograph|stamp|scrap|autograph) albums?")
+_ENSEMBLE = _words(r"(?:string|piano|wind|brass|saxophone|vocal|jazz|clarinet) (?:quartets?|quintets?|trios?|sextets?|octets?)")
+_FOR_PLAYING = re.compile(r"^(?:[\w-]+ )?(?:composition|piece|work)s? for (?:solo )?(?:piano|orchestra|violin|organ|cello|strings|choir|guitar|harpsichord|string|wind|flute)\b", re.I)
+_NO_SONG_TAGS = frozenset({"Record Labels", "Record Charts", "Companies", "Websites", "Biography"})
+# "Clothing and accessories retailer", "Album and singles chart": the last word says what it is.
+_ORGANIZED = re.compile(r"\b(?:compan(?:y|ies)|corporation|conglomerate|retailers?|manufacturers?|makers?|producers?|developers?|publishers?|distributors?|studios?|labels?|charts?|"
+                        r"magazines?|newspapers?|journals?|websites?|troupes?|chains?|networks?|agenc(?:y|ies)|associations?|organi[sz]ations?|firms?|business(?:es)?|industry|brands?|"
+                        r"services?|platforms?|awards?|festivals?|teams?|clubs?|societ(?:y|ies)|union)$", re.I)
+_DOING = re.compile(r"^(?!(?:painting|building|drawing|engraving|etching|clothing|carving|wedding|racing|fighting|string|performing|shopping|sewing|washing|writing|printing|living|fishing|sporting|swimming|training|sailing|walking|hunting|cooking pot|drinking|measuring|musical)\b)\w+ing \w", re.I)
+_MADE_CUT = re.compile(r"\s(?:regulating|involving|into|accompanying|indicating|imitating|than)\s", re.I)
+_STORIES = _things(
+    r"(?:short |feature |television |tv |silent |animated )?films?|movies?|(?:tele|mini)?-?documentar(?:y|ies)|docudramas?|docuseries|(?:tv|television|web|radio|film|book|novel|comics?|"
+    r"comic book|manga|anime|animated|drama|reality|streaming|anthology|children's|video game|game|podcast) (?:series|serials?|shows?|sitcoms?|dramas?|programmes?|programs?|specials?|"
+    r"pilots?|movies?|trilog(?:y|ies)|franchises?|adaptations?|miniseries|plays?|episodes?|soap operas?)|media franchises?|"
+    r"telenovelas?|sitcoms?|soap operas?|mini-?series|(?:talk|game|quiz|variety|chat|reality) shows?|episodes?|podcasts?|web ?(?:series|comics?|toons?)|"
+    r"(?:light |graphic |visual )?novels?|literary works?|novellas?|novelettes?|short stor(?:y|ies)|stor(?:y|ies)|books?|picture books?|trilog(?:y|ies)|memoirs?|autobiograph(?:y|ies)|"
+    r"plays?|traged(?:y|ies)|comed(?:y|ies)|tragicomed(?:y|ies)|musicals?(?=$|[,;]| (?:and|with|based|written|for|of)\b)|operas?|operettas?|ballets?|pantomimes?|poems?|epics?|sonnets?|fairy ?tales?|folk ?tales?|fables?|legends?|"
+    r"manga|anime|comics?|comic (?:books?|strips?)|(?:video|computer|mobile|board|card|role[- ]playing|tabletop|arcade|puzzle|strategy|adventure|shooter|racing|platform|dice|fighting|"
+    r"stealth|horror|party) games?|gamebooks?|fictional (?:universe|world|planet|country|city|town|village|island|location|place|setting|realm|continent)s?",
+    _NEXT + r"|written|attributed|directed|published|created|released|developed|produced|starring|aired|featuring|hosted|set")
+_STORY_NOTE = re.compile(r"\((?:[^()]*\s)?(?:film|novel|book|TV series|series|miniseries|TV programme|TV program|video game|board game|game|comics?|manga|anime|musical|"
+                         r"opera|ballet|play|poem|short story|novella|graphic novel|podcast)\)\s*$", re.I)
+_NOT_STORY = _words(r"(?:mass|current|urban) legends?|role[- ]plays?|comic (?:artist|writer)")
+_BUILDINGS = _things(
+    r"museums?|(?:art )?galler(?:y|ies)|(?:\w+ )?houses?|mansions?|villas?|manors?|palaces?|ch[aâ]teaux?|castles?|forts?|fortress(?:es)?|fortifications?|citadels?|(?:spanish|franciscan|jesuit|catholic) missions?|madras(?:a|ah|as|ahs)|towers?|skyscrapers?|"
+    r"buildings?|hotels?|motels?|resorts?|inns?|pubs?|taverns?|restaurants?|caf[eé]s?|nightclubs?|casinos?|theat(?:er|re)s?|cinemas?|(?:concert|city|town|county|market|guild|village|dance|music|"
+    r"exhibition|residence|sports) halls?|opera houses?|auditoriums?|arenas?|stadiums?|velodromes?|(?:\w+ )?venues?|(?:football|cricket|sports|rugby|recreation) grounds?|ballparks?|gymnasiums?|"
+    r"(?:\w+ )?schools?|colleges?|universit(?:y|ies)|kindergartens?|librar(?:y|ies)|hospitals?|sanatoriums?|asylums?|church(?:es)?|cathedrals?|chapels?|basilicas?|monaster(?:y|ies)|"
+    r"abbeys?|priory|priories|convents?|hermitages?|mosques?|temples?|synagogues?|shrines?|pagodas?|stupas?|gurdwaras?|monuments?|memorials?|triumphal arch(?:es)?|city gates?|obelisks?|"
+    r"prisons?|jails?|gaols?|penitentiar(?:y|ies)|courthouses?|embass(?:y|ies)|(?:shopping|convention|exhibition|arts?|cultural|community|civic|conference|visitor|performing arts) cent(?:er|re)s?|"
+    r"shopping malls?|malls?|department stores?|factor(?:y|ies)|(?:wind|water|saw|paper|textile|cotton|grist|flour|steel)? ?mills?|power (?:stations?|plants?)|barns?|farmhouses?|cottages?|residences?|"
+    r"apartments?|(?:apartment|residential|office|housing|tower) (?:blocks?|complex(?:es)?)|barracks|bunkers?|warehouses?|greenhouses?|pavilions?|observator(?:y|ies)|mausoleums?|pyramids?|amphitheat(?:er|re)s?|ziggurats?|minarets?|(?:royal|official) residences?",
+    _NEXT + r"|serving|designed|constructed|opened|established|founded|housing|listed|converted|demolished|run")
+_NOT_BUILDING = _words(r"schools? of (?!(?:music|art|law|medicine|engineering|nursing|business)\b)[\w ]+|(?:lower|upper|publishing|auction|fashion|production|royal|noble|princely|ducal|record|"
+                       r"trading|software|merchant|clearing|ruling|banking) houses?|houses? of|electoral college|theat(?:er|re)s? of|church(?:es)? of|autocephalous|denominations?|"
+                       r"(?:philosophical|art|architectural|legal|buddhist|martial arts?) schools?|air force|temples? of the|(?:national|state|largest christian|oriental orthodox christian|worldwide) church(?:es)?")
+_DENOMINATION = re.compile(r"^(?:the )?church of (?!the |st\b|saint|our |all |santa |san |christ,|sant)|^(?:the )?(?:roman |eastern |coptic |greek |russian )?(?:catholic|orthodox|lutheran) church(?:es)?$", re.I)
+_GEAR = _things(
+    r"(?:\w+ )?weapons?|siege engines?|explosive devices?|(?:\w+ )?bows?|(?:\w+ )?swimsuits?|swimwear|underwear|undergarments?|(?:engagement|wedding|finger|signet) rings?|head coverings?|neck ?ties?|bow ties?|firearms?|(?:\w+[ -])?rifles?|handguns?|(?:machine|submachine|assault|air|anti-tank|anti-aircraft|naval|field|tank|railway|coastal) ?guns?|guns?|pistols?|revolvers?|shotguns?|carbines?|"
+    r"muskets?|(?:\w+ )?swords?|sabres?|sabers?|katanas?|daggers?|(?:\w+ )?(?:knife|knives)|axes?|battle ?axes?|spears?|lances?|halberds?|polearms?|maces?|clubs?(?= weapon)|"
+    r"(?:cross|long)bows?|bows? and arrows?|(?:hand )?grenades?|grenade launchers?|(?:land|naval) mines?|(?:\w+ )?bombs?|(?:\w+ )?missiles?|torpedo(?:e?s)?|howitzers?|mortars?|cannons?|"
+    r"(?:\w+ )?artillery pieces?|rocket launchers?|flamethrowers?|helmets?|(?:body )?armou?r|shields?|(?:\w+ )?vests?|clothing|(?:clothing |fashion )?accessor(?:y|ies)|garments?|dress(?:es)?|"
+    r"skirts?|kimonos?|robes?|gowns?|costumes?|uniforms?|hats?|caps?(?= worn|$)|headgear|headdress(?:es)?|turbans?|veils?|(?:\w+ )?shoes?|footwear|boots?|sandals?|sneakers?|jackets?|coats?|trousers|"
+    r"jeans|shirts?|gloves?|scar(?:f|ves)|belts?|masks?|handbags?|backpacks?|jewel(?:le)?ry|necklaces?|bracelets?|crowns?|tiaras?|brooch(?:es)?|eyewear|sunglasses",
+    _MADE + r"|worn|thrown|carried|chambered")
+_OBJECTS = _things(
+    r"(?:\w+ )?tools?|(?:\w+ )?devices?|(?:(?:musical|string|stringed|wind|percussion|keyboard|scientific|astronomical|measuring|surgical|optical|navigational|brass|woodwind|bowed|plucked|medical) )+instruments?|instruments?|hammers?|umbrellas?|mirrors?|compass(?:es)?|(?:military )?decorations?|"
+    r"guitars?|pianos?|violins?|drums?|flutes?|trumpets?|synthesi[sz]ers?|lutes?|harps?|(?:\w+ )?machines?|(?:home |kitchen )?appliances?|containers?|box(?:es)?|baskets?|bottles?|vases?|"
+    r"furniture|chairs?|beds?(?= |$)|desks?|sofas?|lamps?|candles?|lanterns?|clocks?|watch(?:es)?|wristwatch(?:es)?|cameras?|lens(?:es)?|telescopes?|microscopes?|(?:smart|mobile |cell |tele)?phones?|"
+    r"(?:\w+ )?computers?|laptops?|notebooks?|calculators?|(?:\w+ )?consoles?|(?:game|video game) controllers?|microprocessors?|processors?|printers?|televisions?|radios?|loudspeakers?|"
+    r"(?:\w+ )?engines?|electric (?:motors?|batter(?:y|ies))|toys?|dolls?|puppets?|puzzles?|playing cards?|"
+    r"(?:\w+ )?dish(?:es)?|foods?|foodstuffs?|(?:\w+ )?(?:drinks?|beverages?)|(?:\w+ )?cheeses?|breads?|flatbreads?|desserts?|cakes?|pastr(?:y|ies)|cookies?|biscuits?|pies?|soups?|stews?|sauces?|condiments?|"
+    r"salads?|sandwich(?:es)?|sausages?|noodles?|pasta|dumplings?|snacks?|confections?|confectioner(?:y|ies)|cand(?:y|ies)|chocolate(?: bars?)?|ice creams?|cocktails?|beers?|wines?|liqueurs?|whisk(?:e)?ys?|teas?|coffees?|"
+    r"(?:\w+ )?paintings?|(?:\w+ )?sculptures?|statues?|statuettes?|busts?|frescos?|frescoes|murals?|mosaics?|tapestr(?:y|ies)|altarpieces?|triptychs?|(?:woodblock )?prints?|drawings?|engravings?|etchings?|photographs?|"
+    r"artworks?|works? of art|figurines?|manuscripts?|codex|codices|papyrus|papyri|scrolls?|stel(?:e|a|ae)|(?:\w+ )?medals?|coins?|banknotes?|postage stamps?|flags?|troph(?:y|ies)|"
+    r"(?:\w+ )?coffins?|sarcophag(?:us|i)|embroider(?:y|ies)|diamonds?|gemstones?|gems?|potter(?:y|ies)|porcelain|ceramics?|textiles?|fabrics?|carpets?|rugs?|quilts?|(?:\w+ )?artifacts?|(?:\w+ )?artefacts?|relics?",
+    _MADE + r"|eaten|served|created|painted|depicting|consumed|drunk|played|found|traditionally")
+_NOT_OBJECT = _words(r"(?:version control|control|testing|planning|narrative|development|diagnostic|international|binding|security|teaching|learning|marketing|communication|software|configuration|online|web|command[- ]line|statistical|mathematical|literary|rhetorical|plot|analysis|analytical|management|assessment|programming|musical) (?:tools?|devices?|(?<!musical )instruments?)|chemical weapons?|"
+                     r"(?:search|game|physics|chess|template|rendering|inference|workflow|storage|database|browser|graphics|3d) engines?|(?:virtual|state|turing|abstract|political|java virtual|support vector|finite[- ]state) machines?|"
+                     r"(?:legal|financial|policy|statutory|debt|survey) instruments?|quantum computers?|text|word|water dish|satellite dish|deep[- ]fried bacteria|mine|deposit|ore|(?:data|event|signal|image) processors?|"
+                     r"(?:cruise )?missile crisis|bomb disposal|time bombs?|photo?bombs?|logic bombs?|fork bombs?|cluster of")
+_KIND_WORDS = re.compile(r"^(?:[\w'’-]+ ){0,3}?(?:pieces?|items?|articles?|types?|kinds?|variet(?:y|ies)|brands?|series|collections?|sets?|categor(?:y|ies)|lines?|ranges?|models?|pairs?|makes?|"
+                         r"remains|ruins) of (?:an? |the )?(?=\w)", re.I)
+_LISTED = re.compile(r"^(?:u\.?s\.?|united states|grade \w+\*?|national)? ?(?:listed buildings?|(?:historic|heritage) (?:place|site|building|landmark|property)|national historic landmark|"
+                     r"historic district contributing property)\b", re.I)          # says nothing: the title has to
+_BUILDING_TITLE = re.compile(r"[A-Z][\w.'’-]* (?:Palace|Castle|Tower|Stadium|Cathedral|Museum|Madrasa|Madrasah)$")
+_CHATEAU = re.compile(r"^(?:ch[aâ]teau|schloss|burg|palazzo|castello|castillo|palacio|palais) \w", re.I)
+
+
+def _made(title: str, desc: str, tags) -> str:
+    """"song", "story", "building", "gear", "object" or "": what people made, not a company, event or idea."""
+    if title.startswith(("List of ", "Lists of ")) or re.search(r"\b(?:discography|filmography|bibliography|videography)$", title, re.I):
+        return ""
+    text = _PARENS.sub("", desc).strip()
+    if not text or _LISTED.search(text):
+        if _SONG_NOTE.search(title) or ({"Songs", "Albums"} & tags and not tags & _NO_SONG_TAGS and not title[:1].isdigit()):
+            return "song"
+        if _STORY_NOTE.search(title):
+            return "story"
+        name = _subject(title)
+        return "building" if (_BUILDINGS.search(name) or _CHATEAU.search(title)) and not _NOT_BUILDING.search(title) else ""
+    if re.search(r"\b(?:Medal|Trophy)$", _PARENS.sub("", title)) and re.search(r"\baward\b", text, re.I):
+        return "object"
+    m = _KIND_WORDS.match(text)
+    whole = [text] if not m else [text[m.end():], text]
+    idea = _SONG_IDEA.fullmatch(_PARENS.sub("", title).strip()) and not _ONE_SONG.search(text)
+    if _FOR_PLAYING.search(text) and not idea:
+        return "song"
+    for part in whole:
+        head = _MADE_CUT.split(_HEAD.split(_CUT.split(part, maxsplit=1)[0], maxsplit=1)[0], maxsplit=1)[0].strip()
+        if _ORGANIZED.search(head) or _DOING.search(head):
+            return ""
+        if _ENSEMBLE.search(head) and not re.search(r"\b(?:by|composed|composition)\b", text, re.I):
+            return "" if idea else "person"
+        if (part is text or re.match(r"(?:set|series|collection|cycle|group) of", text, re.I)) and _SONGS.search(head):
+            return "" if idea or _NOT_SONG.search(text) else "song"
+        if (_STORIES.search(head) and not _NOT_STORY.search(head)) or (re.search(r"\bseason$", head, re.I) and _SHOW.search(desc)):
+            return "story"
+        if _BUILDINGS.search(head) and not _NOT_BUILDING.search(part) and not _DENOMINATION.search(title):
+            return "building"
+        if _GEAR.search(head) and not _NOT_OBJECT.search(head):
+            return "gear"
+        if _OBJECTS.search(head) and not _NOT_OBJECT.search(head) and not (
+                {"Computing", "Software"} & tags and re.search(r"\btools?\b", head, re.I)):
+            return "object"
+    if _STORY_NOTE.search(title):
+        return "story"
+    if _SONG_NOTE.search(title):
+        return "song"
+    return "building" if _BUILDING_TITLE.search(title) else ""
+
+
 def classify(entry: Mapping | None) -> Affinity:
     """The Magic color(s) of one record entry, and what kind of thing it is about (KINDS).
     Pure; cheap enough for a whole collection."""
     if not entry:
         return _NONE
     title, desc = entry.get("t") or "", entry.get("d") or ""
+    if _NO_PERSON.search(desc) or title.endswith("(disambiguation)"):
+        return _NONE                    # lists of what shares a name carry the tags of whatever is on them
     # "Murder of ..." has the Biography tag as well, but not a birth year
     event = _is_event(title, desc) and not _BORN.search(desc)
     projects = {t.split("/", 1)[0] for t in entry.get("p") or ()}
@@ -1092,17 +1400,26 @@ def classify(entry: Mapping | None) -> Affinity:
     if kind == "animal" and _flies(title, desc, tags):
         kind = "flyer"
     if not kind:
-        kind = "town" if _is_town(title, desc, tags) else _moves(title, desc, tags)
+        # "United States historic place" says nothing: only the title does
+        told = "" if _LISTED.search(_PARENS.sub("", desc).strip()) else desc
+        kind = "town" if _is_town(title, desc, tags) else _moves(title, desc, tags) \
+            or (not told and _moves(title, told, tags)) or _made(title, desc, tags)
     if kind in _COLORLESS_KINDS:
         return Affinity(kind=kind)
-    return replace(a, kind=kind) if kind != a.kind else a
+    if kind != a.kind:
+        a = replace(a, kind=kind)
+    if not a.colors and kind in ("animal", "flyer"):        # a racehorse is an animal, whatever its tags are about
+        return replace(a, colors={"G": Score(WIDER, DESC_POINTS)}, reasons={"G": ("an animal",)})
+    if not a.colors and kind == "building" and re.search(r"\b(?:castle|fort|fortress|citadel)$", _subject(title), re.I):
+        return replace(a, colors={"W": Score(WIDER, DESC_POINTS)}, reasons={"W": ("title: " + title.split()[-1].lower(),)})
+    return _job_affinity(title, desc, tags, a) if kind == "person" else a
 
 
 def _colors(entry: Mapping, event: bool = False) -> Affinity:
     title, desc = entry.get("t") or "", entry.get("d") or ""
     tags = [t.split("/", 1)[0] for t in entry.get("p") or ()]
     tagset = set(tags)
-    if not event and _is_person(desc, tagset):
+    if not event and _is_person(desc, tagset) and not title.startswith(("List of ", "Lists of ")) and not desc.startswith("List of "):
         return _PERSON
     if tagset & _WORK_TAGS or _WORK.search(desc) or _WORK_TITLE.search(title):
         return _NONE                    # about a work or a team, whatever its name or plot says
@@ -1128,6 +1445,10 @@ def _colors(entry: Mapping, event: bool = False) -> Affinity:
             said["B", EXACT] = "description: " + m.group(0).strip().lower()
         elif " of the " not in name and (m := _SICK_TITLE.search(name)):
             said["B", EXACT] = "title: " + m.group(0).strip().lower()
+    if re.search(r"\bpeace treat(?:y|ies)\b", subject, re.I):
+        said.setdefault(("W", WIDER), "description: peace treaty")
+    if _TREATY.search(subject):
+        said.pop(("R", WIDER), None)
     war = _WAR_TAG in tagset
     ancient = bool(_ANCIENT.search(subject))
     tagged: dict[tuple[str, int], str] = {}
@@ -1151,7 +1472,7 @@ def _colors(entry: Mapping, event: bool = False) -> Affinity:
         tagged.setdefault((color, level), t)
     if war and ("R", WIDER) not in tagged:
         text = f"{title} {subject}"
-        if ("R", WIDER) in said or (_WAR_WORDS.search(text) and not _NOT_A_WAR.search(text)):
+        if (("R", WIDER) in said and not _TREATY.search(text)) or (_WAR_WORDS.search(text) and not _NOT_A_WAR.search(text)):
             tagged["R", WIDER] = _WAR_TAG
 
     # historic sites: the description, or the tag unless it is a living town that merely has some
@@ -1232,7 +1553,7 @@ def tag_stats(cache: Path, lang: str, cards: Iterable, has_art: Callable[[int], 
         out["looked_up"] += 1
         if a.kind:
             out["kinds"][a.kind] += 1
-        if a.people:
+        if a.people and not a.colors:
             out["people"] += 1
         elif not a.colors:
             out["no_color"] += 1
@@ -1252,8 +1573,8 @@ def describe_card(entry: Mapping | None, affinity: Affinity | None = None) -> li
     if entry.get("d"):
         lines.append(entry["d"])
     lines.append("Tags: " + (", ".join(entry.get("p") or ()) or "none"))
-    if a.people:
-        lines.append("Color: none (about a person)")
+    if a.people and not a.colors:
+        lines.append("Color: none (about a person without a job that has a color)")
     elif a.kind in _COLORLESS_KINDS:
         lines.append(f"Color: none (about {KINDS[a.kind][0]})")
     elif not a.colors:
@@ -1265,7 +1586,7 @@ def describe_card(entry: Mapping | None, affinity: Affinity | None = None) -> li
             prefix = f"Why {COLOR_NAMES[c]}: " if len(a.colors) > 1 else "Why: "
             lines.append(prefix + "; ".join(a.reasons.get(c, ())))
     if a.kind:
-        lines.append("About {}: only goes on {}".format(*KINDS[a.kind]))
+        lines.append("About {}: {} {}".format(KINDS[a.kind][0], "goes first on" if a.kind in SOFT_KINDS else "only goes on", KINDS[a.kind][1]))
     if entry.get("gone"):
         lines.append("The article no longer exists on Wikipedia.")
     return lines

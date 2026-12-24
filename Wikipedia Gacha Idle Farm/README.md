@@ -173,7 +173,7 @@ Magic cards first get articles that suit their color. The color comes from the a
 | White, Plains | Places of worship, religion | Law, castles, hospitals |
 | Blue, Island | Energy and technology | Rivers, seas, science, schools |
 | Black, Swamp | Cemeteries, burials, historical sites, diseases and plagues | (none) |
-| Red, Mountain | Mountains, volcanoes | Battles, earthquakes, deserts |
+| Red, Mountain | Mountains, volcanoes | Deserts |
 | Green, Forest | National parks, forests | Plants, animals, fungi |
 
 **Some articles only go on some cards:**
@@ -183,13 +183,14 @@ Magic cards first get articles that suit their color. The color comes from the a
 | A person or an animal | Creatures (not land creatures) |
 | A bird, bug, bat, aircraft or spacecraft | Cards with flying |
 | A vehicle: a car, ship, train, tank... | Vehicle cards |
-| An event: a battle, election, disaster, tournament, festival... | Instants and sorceries |
+| An event: a battle, election, disaster, tournament, festival... | Instants and sorceries (never by color) |
+| A song or album | Instants and sorceries (never by color) |
 | A town, city, village or local district | Lands, basic or not |
 | A place of transportation: a station, airport, road, bridge, port... | Colorless lands |
 
-Everything else can go on any card. `--random` turns this off together with the color matching. **[FILTERS.md](FILTERS.md) explains every filter in full**, and what happens when articles run out.
+Films, shows, books and games go first on enchantments, objects and weapons on artifacts, and buildings on lands, but other cards may get them too. Everything else can go on any card. `--random` turns this off together with the color matching. **[FILTERS.md](FILTERS.md) explains every filter in full**, and what happens when articles run out.
 
-If no matching article is left, the card gets one without a color. A picture always matters more than a match. Articles about one person never have a color, and the `Death` tag isn't used. Decks that aren't Magic still get random cards.
+If no matching article is left, the card gets one without a color. A picture always matters more than a match. People get a color from what they did, except leaders, artists and performers, who have none, and the `Death` tag isn't used. Decks that aren't Magic still get random cards.
 
 **Each article is looked up once.** The tags are saved in `.wgtts-cache/wiki_tags_en.json`, and everything after that reads the file instead of asking Wikipedia: skinning, the counts and `!wg tags`. New articles are looked up at the end of `build` (your Skinner is already finished by then) and by the helper in the background, players' cards included. Wikipedia gets one request for 50 articles about every 5 seconds, so the first time takes around 12 minutes for 6,000 cards. You can stop it with Ctrl+C; the next run goes on from there.
 

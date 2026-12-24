@@ -878,10 +878,14 @@ def _face_colors(card: dict, face: dict) -> tuple:
 
 # What an article is about (affinity.kind, see wikitags.KINDS and FILTERS.md) decides which cards may
 # get it; an article about anything else can go on any card.
-_THING, _LIVING, _HAPPENING, _UNKNOWN, _TOWN, _TRANSPORT, _VEHICLE, _AIRCRAFT, _FLYER = range(9)
-_KINDS = {"": _THING, "person": _LIVING, "animal": _LIVING, "event": _HAPPENING, "town": _TOWN, "transport": _TRANSPORT,
-          "vehicle": _VEHICLE, "aircraft": _AIRCRAFT, "flyer": _FLYER}
-_NO_COLOR = frozenset({_TOWN, _TRANSPORT, _VEHICLE, _AIRCRAFT})
+_THING, _LIVING, _HAPPENING, _UNKNOWN, _TOWN, _TRANSPORT, _VEHICLE, _AIRCRAFT, _FLYER, _STORY, _BUILDING, _GEAR, _OBJECT = range(13)
+_KINDS = {"": _THING, "person": _LIVING, "animal": _LIVING, "event": _HAPPENING, "song": _HAPPENING, "town": _TOWN,
+          "transport": _TRANSPORT, "vehicle": _VEHICLE, "aircraft": _AIRCRAFT, "flyer": _FLYER, "story": _STORY,
+          "building": _BUILDING, "gear": _GEAR, "object": _OBJECT}
+_NO_COLOR = frozenset({_TOWN, _TRANSPORT, _VEHICLE, _AIRCRAFT, _HAPPENING})
+# Any card may get these, but the ones that ask for them (`own`) go first: for the others they come after all
+# other colorless articles. One with a color is only asked for by cards of that color, or of none.
+_SOFT = (_STORY, _BUILDING, _GEAR, _OBJECT)
 
 
 class _Take(NamedTuple):
@@ -894,16 +898,22 @@ class _Take(NamedTuple):
     even: bool = False
 
 
-_ANY = _Take((_THING,))
-_CREATURE = _Take((_THING, _LIVING))
-_SPELL = _Take((_THING, _HAPPENING))
-_BASIC_LAND = _Take((_THING, _TOWN), ((_TOWN,),), "wider", True)       # a Forest is a forest first
-_COLORED_LAND = _Take((_THING, _TOWN), ((_TOWN,),), "exact", True)
-_COLORLESS_LAND = _Take((_THING, _TOWN, _TRANSPORT), ((_TOWN,), (_TRANSPORT,)), "exact", True)
-_VEHICLE_CARD = _Take((_THING, _VEHICLE), ((_VEHICLE,),))
-_FLYING_VEHICLE = _Take((_THING, _VEHICLE, _AIRCRAFT, _FLYER), ((_AIRCRAFT,), (_VEHICLE,), (_FLYER,)))
-_FLYING_CREATURE = _Take((_THING, _LIVING, _AIRCRAFT, _FLYER), ((_AIRCRAFT, _FLYER),))
-_FLYING_OTHER = _Take((_THING, _AIRCRAFT, _FLYER), ((_AIRCRAFT, _FLYER),))
+_FREE = (_THING, *_SOFT)
+_SITES = (_TOWN, _BUILDING)
+_ANY = _Take(_FREE)
+_CREATURE = _Take((*_FREE, _LIVING))
+_SPELL = _Take((*_FREE, _HAPPENING), ((_HAPPENING,),), "exact", True)
+_ENCHANTMENT = _Take(_FREE, ((_STORY,),), "exact", True)
+_SAGA = _Take(_FREE, ((_STORY,),))
+_ARTIFACT = _Take(_FREE, ((_OBJECT, _GEAR),), "exact", True)
+_EQUIPMENT = _Take(_FREE, ((_GEAR,), (_OBJECT,)))
+_BASIC_LAND = _Take((*_FREE, _TOWN), (_SITES,), "wider", True)       # a Forest is a forest first
+_COLORED_LAND = _Take((*_FREE, _TOWN), (_SITES,), "exact", True)
+_COLORLESS_LAND = _Take((*_FREE, _TOWN, _TRANSPORT), (_SITES, (_TRANSPORT,)), "exact", True)
+_VEHICLE_CARD = _Take((*_FREE, _VEHICLE), ((_VEHICLE,),))
+_FLYING_VEHICLE = _Take((*_FREE, _VEHICLE, _AIRCRAFT, _FLYER), ((_AIRCRAFT,), (_VEHICLE,), (_FLYER,)))
+_FLYING_CREATURE = _Take((*_FREE, _LIVING, _AIRCRAFT, _FLYER), ((_AIRCRAFT, _FLYER),))
+_FLYING_OTHER = _Take((*_FREE, _AIRCRAFT, _FLYER), ((_AIRCRAFT, _FLYER),))
 
 
 def _has_flying(card: dict, face: dict) -> bool:
@@ -946,7 +956,13 @@ def _accepts(card: dict, face: dict) -> _Take:
         return _FLYING_VEHICLE if flying else _VEHICLE_CARD
     if "Creature" in types:
         return _FLYING_CREATURE if flying else _CREATURE
-    return _FLYING_OTHER if flying else _ANY
+    if flying:
+        return _FLYING_OTHER
+    if "Equipment" in sub.split():
+        return _EQUIPMENT
+    if "Enchantment" in types:
+        return _SAGA if "Saga" in sub.split() else _ENCHANTMENT
+    return _ARTIFACT if "Artifact" in types else _ANY
 
 
 def _main_accepts(unit: dict) -> _Take:
@@ -1006,7 +1022,8 @@ class _ThemePool:
             art = bool(w.art_path)
             for c, n in lv.items():
                 self.queues.setdefault((art, "exact" if n == 2 else "wider", c, kind), []).append(i)
-            self.queues.setdefault((art, "own", "", kind), []).append(i)
+            for c in (lv if kind in _SOFT and lv else ("",)):
+                self.queues.setdefault((art, "own", c, kind), []).append(i)
             self.queues.setdefault((art, "other" if lv else "neutral", "", kind), []).append(i)
         for q in self.queues.values():
             q.reverse()
@@ -1020,12 +1037,24 @@ class _ThemePool:
         kinds = take.kinds
         if step == "unknown":
             step, kinds = "neutral", (_UNKNOWN,)
-        keys = [(art, step, c, kind) for c in (sorted(target) if step in ("exact", "wider") else ("",)) for kind in kinds]
+        asked = {kind for group in take.own for kind in group}
+        later = [kind for kind in kinds if kind in _SOFT and kind not in asked]
+        keys = [(art, step, c, kind) for c in (sorted(target) if step in ("exact", "wider") else ("",)) for kind in kinds
+                if not (step == "neutral" and kind in later)]
+        if step == "other":
+            keys += [(art, "neutral", "", kind) for kind in later]
         groups = [keys]
         if take.own and take.step == step:
-            groups = [[(art, "own", "", kind) for kind in group] for group in take.own] + groups
+            groups = [[(art, "own", c, kind) for kind in group for c in ("", *sorted(target))] for group in take.own] + groups
             if take.even:                       # (there are far more towns than exact matches)
-                self.rnd.shuffle(groups)
+                own = groups[:-1]
+                if len(own) > 1:                # towns or transport: together one half of the even chance
+                    self.rnd.shuffle(own)
+                halves = [own, groups[-1:]]
+                self.rnd.shuffle(halves)
+                groups = halves[0] + halves[1]
+        elif take.own and step == "neutral" and not target:     # colorless: what cards of that color left over
+            groups = [[(art, "own", c, kind) for kind in group for c in _WUBRG] for group in take.own] + groups
         for group in groups:
             best = self._next(group)
             if best:
@@ -1069,6 +1098,10 @@ class _ThemePool:
                 rest = []
                 if step == "neutral":   # creatures, spells and lands have articles of their own: they choose last
                     left.sort(key=lambda n: (len(wants[n][2].kinds), n))
+                elif step == "exact":   # Equipment before other artifacts, Sagas before other enchantments
+                    left.sort(key=lambda n: (not wants[n][2].own or wants[n][2].even, n))
+                else:
+                    left.sort()
                 for n in left:
                     i = self._unused(art, step, wants[n][0], wants[n][2])
                     if i is None:
@@ -1083,7 +1116,8 @@ class _ThemePool:
     def _use(self, i: int, target: frozenset, taken: set, take: _Take) -> tuple:
         self.uses[i] += 1
         taken.add(self.order[i].id)
-        if any(self.kinds[i] in group for group in take.own):
+        if any(self.kinds[i] in group for group in take.own) and not (
+                self.kinds[i] in _SOFT and self._level(i, target)):
             return self.order[i], "type"
         return self.order[i], ("random", "wider", "exact")[self._level(i, target)] if target else ""
 

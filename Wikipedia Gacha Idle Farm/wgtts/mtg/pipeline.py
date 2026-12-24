@@ -532,7 +532,7 @@ def info_lines(q: dict, cache: Path, looking_up: bool = False, titles=None) -> l
         a = load_tags(cache, lang)[1].get(cid)
         if a is None:
             missing += 1
-        elif a.people:
+        elif a.people and not a.colors:
             people += 1
         elif not a.colors:
             none += 1
@@ -546,7 +546,7 @@ def info_lines(q: dict, cache: Path, looking_up: bool = False, titles=None) -> l
         if exact[c] or wider[c]:
             parts = [f"{n} {word}" for n, word in ((exact[c], "exact"), (wider[c], "wider")) if n]
             out.append(f"{wikitags.COLOR_NAMES[c].capitalize()}: {', '.join(parts)}")
-    rest = [f"{n} {word}" for n, word in ((none, "without a color"), (people, "about people"),
+    rest = [f"{n} {word}" for n, word in ((none, "without a color"), (people, "about people without a color"),
                                          (foreign, "not in English (no tags)")) if n]
     if rest:
         out.append("Others: " + ", ".join(rest))
@@ -1570,7 +1570,8 @@ STOPPED_TEXT = "The Magic helper was stopped; nothing was changed. Start it agai
 
 
 def watch(tts, opts: PipelineOptions | None = None, log=None, planner=None, renderer=None,
-          max_requests: int | None = None, sleep=time.sleep, *, players=None, tag_lookup: bool = False) -> int:
+          max_requests: int | None = None, sleep=time.sleep, *, players=None, tag_lookup: bool = False,
+          only_skinner: str | None = None) -> int:
     """Poll the Skinner(s) every ~1 s and process skin requests from the in-game button, one at a
     time. Survives TTS restarts / table reloads (backs off). Ctrl+C stops it (KeyboardInterrupt
     propagates to the caller). Returns the number of skin requests handled.
@@ -1624,7 +1625,7 @@ def watch(tts, opts: PipelineOptions | None = None, log=None, planner=None, rend
 
     def _poll_into_queue() -> int:
         active = [str(p.get("id")) for p in worker.pending()] if worker is not None else None
-        d = SkinnerLink(tts).poll_full(players.only_skinner if players is not None else None, active)
+        d = SkinnerLink(tts).poll_full(only_skinner or (players.only_skinner if players is not None else None), active)
         n, reqs = d["n"], d["reqs"]
         if worker is not None:
             mp_seen[:] = [x["guid"] for x in d["skinners"] if x.get("mp")]
