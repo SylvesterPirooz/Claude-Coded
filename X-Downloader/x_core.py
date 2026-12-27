@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlparse
 
@@ -217,6 +217,7 @@ class Followed:
     is_private: bool = False
     is_verified: bool = False
     pic_url: str = ""
+    id: str = field(default="", compare=False)     # stays the same when the username changes
 
     @classmethod
     def from_user(cls, user):
@@ -233,7 +234,8 @@ class Followed:
                    bool((user.get("privacy") or old).get("protected")),
                    bool(user.get("is_blue_verified") or checks.get("verified")
                         or checks.get("verified_type")),
-                   str(pic).replace("_normal.", "_bigger."))
+                   str(pic).replace("_normal.", "_bigger."),
+                   str(user.get("rest_id") or old.get("id_str") or ""))
 
     @classmethod
     def from_json(cls, d):
@@ -242,7 +244,8 @@ class Followed:
         if not USERNAME_RE.fullmatch(name):
             return None
         return cls(name, str(d.get("full_name") or ""), bool(d.get("is_private")),
-                   bool(d.get("is_verified")), str(d.get("pic_url") or ""))
+                   bool(d.get("is_verified")), str(d.get("pic_url") or ""),
+                   str(d.get("id") or ""))
 
 
 def _count(user, group, new, old):
@@ -868,6 +871,149 @@ def forget_following(path):
         os.remove(path)
     except FileNotFoundError:
         pass
+
+
+# ---------- folders for the accounts you follow ----------
+
+class Folder:
+    """A folder in the Following list. The outermost one has no name and holds everything;
+    accounts that aren't in any folder aren't written down.
+
+    Accounts you no longer follow keep their place here, so an incomplete sync loses nothing
+    and following someone again puts them back."""
+
+    def __init__(self, name="", opened=True):
+        self.name, self.opened = name, opened
+        self.folders, self.accounts = [], set()
+
+    def walk(self):
+        """This folder and every folder inside it."""
+        yield self
+        for f in self.folders:
+            yield from f.walk()
+
+    def parent_of(self, folder):
+        return next((f for f in self.walk() if any(s is folder for s in f.folders)), None)
+
+    def path_to(self, folder):
+        """The names from here down to that folder."""
+        names = []
+        while folder is not None and folder is not self:
+            names.insert(0, folder.name)
+            folder = self.parent_of(folder)
+        return names
+
+    def free_name(self, name, besides=None):
+        """The name, with a number added if a folder in here already has it."""
+        name = " ".join(name.split())[:60].strip() or "New folder"
+        taken = {f.name.casefold() for f in self.folders if f is not besides}
+        new, n = name, 2
+        while new.casefold() in taken:
+            new, n = f"{name} ({n})", n + 1
+        return new
+
+    # The rest is meant for the outermost folder.
+    def add(self, name, into=None):
+        into = into or self
+        folder = Folder(into.free_name(name))
+        into.folders.append(folder)
+        return folder
+
+    def rename(self, folder, name):
+        folder.name = self.parent_of(folder).free_name(name, besides=folder)
+
+    def put(self, usernames, into):
+        """Move accounts into a folder. Into the outermost one: out of every folder."""
+        usernames = set(usernames)
+        for f in self.walk():
+            f.accounts -= usernames
+        if into is not self:
+            into.accounts |= usernames
+
+    def can_move(self, folder, into):
+        return not any(f is into for f in folder.walk())
+
+    def move(self, folder, into):
+        old = self.parent_of(folder)
+        if old is into or not self.can_move(folder, into):
+            return
+        old.folders = [f for f in old.folders if f is not folder]
+        folder.name = into.free_name(folder.name)
+        into.folders.append(folder)
+
+    def remove(self, folder):
+        """Take a folder away. What's in it moves up to where the folder was."""
+        parent = self.parent_of(folder)
+        parent.folders = [f for f in parent.folders if f is not folder]
+        for f in folder.folders:
+            f.name = parent.free_name(f.name)
+            parent.folders.append(f)
+        if parent is not self:
+            parent.accounts |= folder.accounts
+
+    def follow_renames(self, before, now):
+        """Accounts that changed their username since the last sync stay in their folder.
+        True if there were any in a folder."""
+        old = {a.id: a.username for a in before if a.id}
+        new = {old[a.id]: a.username for a in now
+               if a.id in old and old[a.id] != a.username}
+        if not any(f.accounts & new.keys() for f in self.walk()):
+            return False
+        self.put(set(new.values()) - new.keys(), self)      # names given up by someone else
+        for f in self.walk():
+            f.accounts = {new.get(n, n) for n in f.accounts}
+        return True
+
+    def to_json(self):
+        return {"name": self.name, "open": self.opened, "accounts": sorted(self.accounts),
+                "folders": [f.to_json() for f in self.folders]}
+
+    @classmethod
+    def from_json(cls, d, _seen=None):
+        """Raises ValueError, KeyError, TypeError or AttributeError if it isn't a folder."""
+        outermost, seen = _seen is None, set() if _seen is None else _seen
+        folder = cls("" if outermost else " ".join(d["name"].split()), bool(d["open"]))
+        if not outermost:
+            for name in d["accounts"]:
+                if USERNAME_RE.fullmatch(name) and name not in seen:
+                    seen.add(name)
+                    folder.accounts.add(name)
+        for sub in d["folders"]:
+            sub = cls.from_json(sub, seen)
+            sub.name = folder.free_name(sub.name)
+            folder.folders.append(sub)
+        return folder
+
+
+def disk_name(name):
+    """The name of a folder in the Following list, as a folder on the disk."""
+    name = "".join("-" if c == "/" or ord(c) < 32 else c for c in name).lstrip(". ")
+    return name or "Folder"
+
+
+def folders_file(folder, username):
+    return os.path.join(folder, f"folders-{username}.json")
+
+
+def save_folders(path, folders):
+    _write_private(path, folders.to_json())
+
+
+def load_folders(path):
+    """(the outermost Folder, a problem to tell the user about or ""). An unreadable file is
+    set aside rather than overwritten by the next change."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return Folder.from_json(json.load(f)), ""
+    except FileNotFoundError:
+        return Folder(), ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        aside = path + ".damaged"
+        try:
+            os.replace(path, aside)
+        except OSError:
+            pass
+        return Folder(), f"Couldn't read your folders, so they start empty. The old file: {aside}"
 
 
 # ---------- saving files ----------
