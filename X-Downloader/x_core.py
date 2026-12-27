@@ -985,6 +985,12 @@ class Folder:
         return folder
 
 
+def disk_name(name):
+    """The name of a folder in the Following list, as a folder on the disk."""
+    name = "".join("-" if c == "/" or ord(c) < 32 else c for c in name).lstrip(". ")
+    return name or "Folder"
+
+
 def folders_file(folder, username):
     return os.path.join(folder, f"folders-{username}.json")
 

@@ -18,6 +18,7 @@ their own environment the first time, so nothing is installed into Ubuntu's Pyth
 PySide6-Addons brings Qt's video player, used to play videos in the hover preview.
 """
 
+import json
 import os
 import shutil
 import sys
@@ -33,7 +34,7 @@ try:
     import instaloader  # noqa: F401
     import requests
     from PySide6.QtCore import (
-        QAbstractListModel, QBuffer, QByteArray, QEvent, QIODevice, QItemSelection,
+        QAbstractListModel, QBuffer, QByteArray, QDir, QEvent, QIODevice, QItemSelection,
         QLoggingCategory, QMimeData,
         QItemSelectionModel, QModelIndex, QObject, QPersistentModelIndex, QPoint, QRect,
         QSettings, QSize, QSortFilterProxyModel, QStringListModel, Qt, QTimer, QUrl, Signal,
@@ -44,8 +45,9 @@ try:
         QStandardItem, QStandardItemModel, QTransform,
     )
     from PySide6.QtWidgets import (
-        QAbstractItemView, QApplication, QComboBox, QCompleter, QDialog, QFileDialog,
-        QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QMainWindow, QMenu,
+        QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDialog,
+        QDialogButtonBox, QFileDialog, QFileSystemModel, QFormLayout, QFrame,
+        QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QMainWindow, QMenu,
         QMessageBox, QProgressBar, QPushButton, QSplitter, QStyle, QStyledItemDelegate,
         QStyleOptionViewItem, QTreeView, QTabWidget, QToolButton, QVBoxLayout, QWidget,
     )
@@ -122,6 +124,8 @@ them</td></tr>
 <tr><td><b>Ctrl + G</b></td><td>Go to the Following list's filter (Enter opens the first
 match)</td></tr>
 <tr><td><b>Ctrl + Enter</b></td><td>Download what's ticked</td></tr>
+<tr><td><b>Ctrl + ,</b></td><td>Settings: the default folder, and when to ask where to
+save</td></tr>
 <tr><td><b>Right-click</b></td><td>More actions, such as highlighting the whole post</td></tr>
 </table>
 <p>The hover preview plays videos, GIFs and animated WebP pictures on a loop, without
@@ -1643,6 +1647,169 @@ class FollowingPanel(QWidget):
         return super().eventFilter(obj, e)
 
 
+# ---------- where files go ----------
+
+def tidy(path):
+    """A path as people write it: ~ for the home folder."""
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def under(base, path):
+    """The path as seen from the base folder, or the whole path if it's somewhere else."""
+    inside = os.path.relpath(path, base)
+    return path if inside == ".." or inside.startswith(".." + os.sep) else \
+        "" if inside == "." else inside
+
+
+def blocked_by(path):
+    """The file that's in the way of making this folder, or ""."""
+    while path != os.path.dirname(path):
+        if os.path.lexists(path):
+            return "" if os.path.isdir(path) else path
+        path = os.path.dirname(path)
+    return ""
+
+
+class SaveDialog(QDialog):
+    """Asks where in the default folder a download goes."""
+
+    def __init__(self, parent, base, suggested, what):
+        super().__init__(parent)
+        self.base = base
+        self.setWindowTitle("Save to")
+        self.where = QLineEdit(under(base, suggested))
+        self.where.setPlaceholderText("the default folder itself")
+        self.where.textChanged.connect(self._check)
+        row = QHBoxLayout()
+        row.addWidget(QLabel(f"{tidy(base).rstrip(os.sep)}{os.sep}", textFormat=Qt.PlainText))
+        row.addWidget(self.where, 1)
+        self.tree = QTreeView(headerHidden=True)
+        self.tree.setMinimumHeight(220)
+        self.files = QFileSystemModel(self)
+        self.files.setFilter(QDir.AllDirs | QDir.NoDotAndDotDot)
+        if os.path.isdir(base):
+            self.files.setRootPath(base)
+            self.tree.setModel(self.files)
+            self.tree.setRootIndex(self.files.index(base))
+            for column in range(1, self.files.columnCount()):
+                self.tree.hideColumn(column)
+            if os.path.isdir(suggested) and under(base, suggested) not in ("", suggested):
+                self.tree.setCurrentIndex(self.files.index(suggested))
+            self.tree.selectionModel().currentChanged.connect(self._picked)
+            self.where.textEdited.connect(lambda *_: self.tree.clearSelection())
+        else:
+            self.tree.hide()                # nothing in it to pick from yet
+        self.note = QLabel(wordWrap=True, textFormat=Qt.PlainText)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        self.buttons.button(QDialogButtonBox.Save).setDefault(True)
+        other = self.buttons.addButton("Somewhere else…", QDialogButtonBox.ActionRole)
+        other.clicked.connect(self._elsewhere)
+        other.setAutoDefault(False)
+        box = QVBoxLayout(self)
+        box.addWidget(QLabel(what, textFormat=Qt.PlainText))
+        box.addLayout(row)
+        box.addWidget(self.tree, 1)
+        box.addWidget(self.note)
+        box.addWidget(self.buttons)
+        self.resize(560, 420 if os.path.isdir(base) else 0)
+        self.where.selectAll()
+        self.where.setFocus()
+        self._check()
+
+    def folder(self):
+        text = os.path.expanduser(self.where.text().strip())
+        return os.path.normpath(os.path.join(self.base, text))
+
+    def _check(self, *_):
+        folder = self.folder()
+        file = blocked_by(folder)
+        self.note.setText(f"{tidy(file)} is a file, not a folder." if file else
+                          f"Saves into {tidy(folder)}"
+                          f"{'' if os.path.isdir(folder) else '  (a new folder)'}")
+        self.buttons.button(QDialogButtonBox.Save).setEnabled(not file)
+
+    def _picked(self, index, _=None):
+        if index.isValid():
+            self.where.setText(under(self.base, self.files.filePath(index)))
+
+    def _elsewhere(self):
+        start = self.folder()
+        while not os.path.isdir(start):
+            start = os.path.dirname(start)
+        folder = QFileDialog.getExistingDirectory(self, "Choose where to save", start)
+        if folder:
+            self.tree.clearSelection()
+            self.where.setText(under(self.base, os.path.normpath(folder)))
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent, base, by_folder, per_account):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.base = QLineEdit(base)
+        self.base.textChanged.connect(self._check)
+        browse = QPushButton("Browse…", clicked=self._browse)
+        browse.setAutoDefault(False)
+        row = QHBoxLayout()
+        row.addWidget(self.base, 1)
+        row.addWidget(browse)
+        self.by_folder = QCheckBox("Don't ask for accounts I've sorted into a folder",
+                                   checked=by_folder)
+        self.by_folder.toggled.connect(self._check)
+        self.per_account = QCheckBox("Give each account its own folder inside that one",
+                                     checked=per_account)
+        self.note = QLabel(wordWrap=True, textFormat=Qt.PlainText)
+        self.note.setForegroundRole(QPalette.PlaceholderText)
+        self.per_account.toggled.connect(self._check)
+        inner = QVBoxLayout()
+        inner.setContentsMargins(24, 0, 0, 0)
+        inner.addWidget(self.per_account)
+        inner.addWidget(self.note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        box = QVBoxLayout(self)
+        box.addWidget(QLabel("<b>Default folder for downloads</b>"))
+        box.addLayout(row)
+        box.addSpacing(10)
+        box.addWidget(QLabel("<b>Asking where to save</b>"))
+        box.addWidget(self.by_folder)
+        box.addLayout(inner)
+        box.addStretch(1)
+        box.addWidget(self.buttons)
+        self.setMinimumWidth(520)
+        self._check()
+
+    def folder(self):
+        return os.path.abspath(os.path.expanduser(self.base.text().strip() or DEFAULT_OUT))
+
+    def _check(self, *_):
+        on, folder = self.by_folder.isChecked(), self.folder()
+        self.per_account.setEnabled(on)
+        file = blocked_by(folder)
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(not file)
+        if file:
+            self.note.setText(f"{tidy(file)} is a file, not a folder.")
+        elif on:
+            example = os.path.join(folder, "Art", *(["someone"] if self.per_account.isChecked()
+                                                    else []))
+            self.note.setText(f"@someone in your folder \"Art\" saves into {tidy(example)}. "
+                              "Everyone else still asks.")
+        else:
+            self.note.setText("Every download asks where to save.")
+
+    def _browse(self):
+        start = self.folder()
+        while not os.path.isdir(start):
+            start = os.path.dirname(start)
+        folder = QFileDialog.getExistingDirectory(self, "Choose the default folder", start)
+        if folder:
+            self.base.setText(folder)
+
+
 # ---------- main window ----------
 
 class Window(QMainWindow):
@@ -1686,6 +1853,7 @@ class Window(QMainWindow):
         self.renewing = set()           # keys whose video link is being renewed
         self.renew_stop = threading.Event()     # set when the login those renewals use goes
         self.follow_stop = None         # Event while the Following list syncs
+        self.disk_folder = None         # where the model's saved marks come from
         self.follow_client = None       # whose list the Following panel shows
         self.asking = False             # a question or login window from load() is open
 
@@ -1763,17 +1931,16 @@ class Window(QMainWindow):
         self.empty.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.view.installEventFilter(self)
 
-        self.out = QLineEdit()
-        self.out.editingFinished.connect(self._folder_changed)
-        self.out.setToolTip("A subfolder named after the profile is created here")
-        self.browse_btn = QPushButton("Browse…", clicked=self._browse)
+        self.where = QLineEdit(readOnly=True, frame=False, focusPolicy=Qt.ClickFocus)
+        self.where.setStyleSheet("background: transparent")
+        self.settings_btn = QPushButton("Settings…", clicked=self._show_settings)
+        self.settings_btn.setToolTip("The default folder, and when to ask where to save (Ctrl+,)")
         self.open_btn = QPushButton("Open folder", clicked=self._open_folder)
         self.get_btn = QPushButton(clicked=self._download_clicked)
         self.get_btn.setMinimumWidth(170)
         bottom = QHBoxLayout()
-        bottom.addWidget(QLabel("Save into:"))
-        bottom.addWidget(self.out, 1)
-        for w in (self.browse_btn, self.open_btn, self.get_btn):
+        bottom.addWidget(self.where, 1)
+        for w in (self.settings_btn, self.open_btn, self.get_btn):
             bottom.addWidget(w)
 
         self.counts = QLabel()
@@ -1824,7 +1991,7 @@ class Window(QMainWindow):
         for keys, action in (("Ctrl+F", self._focus_search), ("Ctrl+L", self._focus_target),
                              ("Ctrl+G", self._focus_following),
                              ("Ctrl+Return", self._download_key), ("Ctrl+Enter", self._download_key),
-                             ("F1", self._show_help)):
+                             ("Ctrl+,", self._show_settings), ("F1", self._show_help)):
             QShortcut(QKeySequence(keys), self, activated=action)
         for keys, action in (("Ctrl+I", self.view.invert_highlight),
                              ("Ctrl+Shift+A", self._untick_all)):
@@ -1832,7 +1999,6 @@ class Window(QMainWindow):
                       context=Qt.WidgetShortcut)
 
     def _restore(self):
-        self.out.setText(self.settings.value("folder", DEFAULT_OUT))
         self.amount.setCurrentIndex(max(0, self.amount.findText(
             str(self.settings.value("amount", "50 posts")))))
         self.order.setCurrentIndex(1 if self.settings.value("order") == "oldest" else 0)
@@ -1873,8 +2039,15 @@ class Window(QMainWindow):
         self.tick_btn.setEnabled(picked > 0)
         self.tick_all_btn.setEnabled(shown > 0)
         self.untick_btn.setEnabled(ticked > 0)
-        self.out.setEnabled(not downloading)
-        self.browse_btn.setEnabled(not downloading)
+        self.settings_btn.setEnabled(not downloading)
+        name = self.listing.name if self.listing else None
+        text = (f"Saving into {tidy(self.tally['folder'])}" if downloading else
+                f"@{name} saves into {tidy(self._folder())}" if name in self._sorted_places() else
+                f"Asks where to save, in {tidy(self._base())}")
+        if text != self.where.text():
+            self.where.setText(text)
+            self.where.setCursorPosition(0)
+            self.where.setToolTip(text)
         self.get_btn.setText("Stop download" if downloading else
                              f"Download {ticked:,} ticked" if ticked else "Download ticked")
         self.get_btn.setEnabled(not self.download_stop.is_set() if downloading else ticked > 0)
@@ -2028,6 +2201,7 @@ class Window(QMainWindow):
             self.panel.set_accounts([], core.Folder())
             self.panel.status.setText("Log in to see the accounts you follow.")
             self.names.setStringList([])
+            self._recheck(always=False)
         core.forget_following(self._following_path(name))
         self.say(f"Logged out {name}.")
         self._update()
@@ -2047,6 +2221,7 @@ class Window(QMainWindow):
             core.save_folders(self._folders_path(self.follow_client.username), self.panel.folders)
         except OSError as e:
             self.say(f"Couldn't save your folders: {e.strerror or e}")
+        self._recheck(always=False)
 
     def _following_for(self, client, sync=True):
         """Show the saved list for this login, and sync it if it's missing or old."""
@@ -2077,6 +2252,7 @@ class Window(QMainWindow):
         else:
             self.panel.status.setText(f"{plural(len(accounts), 'account')} · synced "
                                       f"{ago(when)}")
+        self._recheck(always=False)
 
     def _sync_clicked(self):
         if self.follow_stop:
@@ -2242,7 +2418,7 @@ class Window(QMainWindow):
     def _read(self, target):
         stop = self.load_stop = threading.Event()
         client, limit = self.client, self.amount.currentData()
-        base = self._base()
+        places = self._places()
         listing = self.listing
         self.settings.setValue("amount", self.amount.currentText())
         self.say("Opening the profile…" if target else "Loading more…")
@@ -2256,8 +2432,9 @@ class Window(QMainWindow):
             try:
                 if target:
                     listing = client.open(target, stop)
-                    files = core.saved_files(os.path.join(base, listing.name))
-                    self.bridge(lambda: self._opened(listing, files))
+                    folder = places(listing.name)
+                    files = core.saved_files(folder)
+                    self.bridge(lambda: self._opened(listing, folder, files))
                 listing.read(limit, stop, lambda m: self.bridge(lambda: self._add(m)))
                 try:
                     listing.client.save_login()          # Instagram renews the cookie as it goes
@@ -2270,10 +2447,11 @@ class Window(QMainWindow):
             self.bridge(lambda: self._read_done(error, client if target else listing.client))
         threading.Thread(target=work, daemon=True).start()
 
-    def _opened(self, listing, files):
-        self.listing = listing
+    def _opened(self, listing, folder, files):
+        self.listing, self.disk_folder = listing, folder
         self.model.on_disk = files
         self.panel.model.set_current(listing.name)
+        self._recheck(always=False)         # it may have been sorted into a folder meanwhile
 
     def _add(self, media):
         self.incoming += media
@@ -2498,23 +2676,81 @@ class Window(QMainWindow):
 
     # ----- saving -----
     def _base(self):
-        return os.path.abspath(os.path.expanduser(self.out.text().strip() or DEFAULT_OUT))
+        """The default folder."""
+        return os.path.abspath(os.path.expanduser(
+            str(self.settings.value("folder") or "").strip() or DEFAULT_OUT))
+
+    def _is_on(self, setting):
+        return str(self.settings.value(setting, "true")).lower() != "false"
+
+    def _sorted_places(self):
+        """{account: where it saves without asking}, for those sorted into a folder."""
+        places = {}
+        if self._is_on("save_by_folder"):
+            base, own = self._base(), self._is_on("folder_per_account")
+            # Accounts no longer followed keep an unseen place in their folder. Those ask.
+            followed, folders = set(self.panel.usernames()), self.panel.folders
+            for f in folders.walk():
+                path = os.path.join(base, *map(core.disk_name, folders.path_to(f)))
+                for name in f.accounts & followed:
+                    places[name] = os.path.join(path, name) if own else path
+        return places
+
+    def _asked_places(self):
+        """{account: the folder picked last time}, seen from the default folder."""
+        try:
+            places = json.loads(self.settings.value("asked") or "{}")
+            return {k: v for k, v in places.items() if isinstance(v, str)}
+        except (ValueError, TypeError, AttributeError):
+            return {}
+
+    def _places(self):
+        """A function that gives an account's folder. It can be used in any thread."""
+        base, asked, by_itself = self._base(), self._asked_places(), self._sorted_places()
+        return lambda name: by_itself.get(name) or os.path.normpath(
+            os.path.join(base, asked.get(name, name)))
 
     def _folder(self):
-        return os.path.join(self._base(), self.listing.name) if self.listing else self._base()
+        return self._places()(self.listing.name) if self.listing else self._base()
 
-    def _browse(self):
-        start = os.path.expanduser(self.out.text())
-        folder = QFileDialog.getExistingDirectory(
-            self, "Choose where to save", start if os.path.isdir(start) else os.path.expanduser("~"))
-        if folder:
-            self.out.setText(folder)
-            self._folder_changed()
+    def _ask_where(self, suggested, count):
+        """The folder picked in the "Save to" window, or None."""
+        dialog = SaveDialog(self, self._base(), suggested,
+                            f"Where should {plural(count, 'file')} from @{self.listing.name} go?")
+        picked = dialog.folder() if dialog.exec() == QDialog.Accepted else None
+        dialog.deleteLater()
+        return picked
 
-    def _folder_changed(self):
-        self.settings.setValue("folder", self.out.text().strip() or DEFAULT_OUT)
-        if self.listing:
-            self.model.set_disk(core.saved_files(self._folder()))
+    def _remember_place(self, name, folder):
+        """Suggested next time, and looked in to mark what's saved already."""
+        asked = self._asked_places()
+        asked.pop(name, None)
+        if folder != os.path.join(self._base(), name):
+            asked[name] = under(self._base(), folder)
+        self.settings.setValue("asked", json.dumps(asked))
+
+    def _recheck(self, always=True):
+        """Mark what's saved already, if the folder for this account may have changed."""
+        if self.download_stop:
+            return                              # done when it finishes
+        if self.listing and (always or self._folder() != self.disk_folder):
+            self.disk_folder = self._folder()
+            self.model.set_disk(core.saved_files(self.disk_folder))
+        self._update()
+
+    def _show_settings(self):
+        if self.download_stop or self.asking:
+            return
+        self._hover(None)
+        dialog = SettingsDialog(self, self._base(), self._is_on("save_by_folder"),
+                                self._is_on("folder_per_account"))
+        if dialog.exec() == QDialog.Accepted:
+            self.settings.setValue("folder", dialog.folder())
+            for name, box in (("save_by_folder", dialog.by_folder),
+                              ("folder_per_account", dialog.per_account)):
+                self.settings.setValue(name, "true" if box.isChecked() else "false")
+            self._recheck()
+        dialog.deleteLater()
 
     def _open_folder(self):
         folder = self._folder()
@@ -2532,11 +2768,22 @@ class Window(QMainWindow):
             self.say("Stopping the download…")
             self._update()
             return
-        chosen = [m for m in self.model.rows if m.key in self.model.ticked]
-        if not chosen:
+        if not self.model.ticked or not self.listing or self.asking:
             return
-        self._folder_changed()              # files may have come or gone since loading
-        folder = self._folder()
+        listing = self.listing
+        if listing.name not in self._sorted_places():
+            self._hover(None)
+            self.asking = True
+            try:
+                folder = self._ask_where(self._folder(), len(self.model.ticked))
+            finally:
+                self.asking = False
+            if folder is None or listing is not self.listing or self.download_stop:
+                return
+            self._remember_place(listing.name, folder)
+        chosen = [m for m in self.model.rows if m.key in self.model.ticked]
+        self._recheck()                     # files may have come or gone since loading
+        folder = self.disk_folder
         already = [m for m in chosen if m.key in self.model.saved]
         todo = [m for m in chosen if m.key not in self.model.saved]
         todo.sort(key=lambda m: (-m.taken, m.index))
@@ -2604,7 +2851,7 @@ class Window(QMainWindow):
         if t["refused"]:
             text = f"{t['refused']} {text} The rest stay ticked."
         self.say(text)
-        self._update()
+        self._recheck(always=False)         # sorted into another folder meanwhile
         if t["failed"] and not stopped:
             lines = [f"• {m.local_time:%Y-%m-%d %H:%M}: {e}" for m, e in t["failed"][:10]]
             if len(t["failed"]) > 10:

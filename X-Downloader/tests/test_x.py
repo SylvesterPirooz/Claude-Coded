@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest
 import requests
-from PySide6.QtCore import QBuffer, QPoint, QRect, QSettings, Qt
+from PySide6.QtCore import QBuffer, QPoint, QRect, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -34,6 +34,7 @@ import x_gui as gui
 
 app = QApplication.instance() or QApplication([])
 app.setStyle("Fusion")
+REAL_ASK_WHERE = gui.Window._ask_where
 
 
 def picture(n, width, height, fmt):
@@ -203,7 +204,9 @@ def wait(until, ms=8000):
 def win(web, tmp_path, monkeypatch):
     monkeypatch.setattr(core, "saved_logins", lambda: [])
     w = gui.Window(QSettings(str(tmp_path / "s.ini"), QSettings.IniFormat))
-    w.out.setText(str(tmp_path / "out"))
+    w.settings.setValue("folder", str(tmp_path / "out"))
+    # "Save to" is answered with what it suggests
+    monkeypatch.setattr(gui.Window, "_ask_where", lambda self, suggested, count: suggested)
     w.resize(1120 + w.split.sizes()[0] + w.split.handleWidth(), 800)   # grid as wide as before
     w.show()
     w.client = FakeClient()
@@ -593,9 +596,9 @@ def test_cancelled_login_dialog_keeps_check(win, monkeypatch):
 def test_folder_locked_while_downloading(win):
     win._tick_all()
     win._download_clicked()
-    assert not win.browse_btn.isEnabled()
+    assert not win.settings_btn.isEnabled()
     wait(lambda: win.download_stop is None, 20000)
-    assert win.browse_btn.isEnabled()
+    assert win.settings_btn.isEnabled()
 
 
 def test_filter_stays_fast(win, web):
@@ -765,7 +768,7 @@ def test_saved_mov_and_jpeg_count_as_saved(win, tmp_path):
     photo = next(m for m in items if not m.is_video)
     (folder / f"{video.stem}.MOV").write_bytes(b"x")
     (folder / f"{photo.stem}.jpeg").write_bytes(b"x")
-    win._folder_changed()
+    win._recheck()
     assert {video.key, photo.key} <= win.model.saved
     assert win.model.paths[video.key].endswith(".MOV")
 
@@ -874,7 +877,7 @@ def test_saved_files_preview_from_disk(win, web, clips, tmp_path):
     folder.mkdir(parents=True)
     shutil.copy(clips / "clip.MOV", folder / f"{video.stem}.MOV")
     shutil.copy(clips / "anim.gif", folder / f"{photo.stem}.jpeg")    # a GIF with the wrong name
-    win._folder_changed()
+    win._recheck()
     hover(win, video)
     assert win.preview.player.source() == gui.QUrl.fromLocalFile(str(folder / f"{video.stem}.MOV"))
     wait(lambda: win.preview.frames > 2, 15000)
@@ -2152,3 +2155,242 @@ def test_folder_deeds_after_a_switch_are_dropped(sorted_):
     win.panel.set_accounts(PEOPLE, core.Folder())
     win.panel.move_to(["dogs"], [], old)
     assert tree(win) == ["birds", "cats_daily", "dogs"]
+
+
+# ---------- where files go ----------
+
+def ask(win, monkeypatch, answer):
+    """Answer the "Save to" question. Returns the folders it suggested."""
+    asked = []
+
+    def where(self, suggested, count):
+        asked.append(suggested)
+        return answer(suggested) if callable(answer) else answer
+    monkeypatch.setattr(gui.Window, "_ask_where", where)
+    return asked
+
+
+def in_dialog(kind, act):
+    """Run act(dialog) once a window of that kind is open."""
+    def look():
+        dialog = app.activeModalWidget()
+        if isinstance(dialog, kind):
+            act(dialog)
+        else:
+            QTimer.singleShot(10, look)
+    QTimer.singleShot(0, look)
+
+
+def press(dialog, button):
+    QTest.mouseClick(dialog.buttons.button(button), Qt.LeftButton)
+
+
+def tick_one(win, row=0):
+    win._untick_all()
+    win.model.set_ticked([shown(win)[row].key], True)
+
+
+@pytest.fixture
+def pets(win):
+    """The open account, cats, is in Pets / Big & small."""
+    win.client.follows = [core.Followed("cats"), core.Followed("dogs")]
+    win._following_for(win.client)
+    wait(lambda: win.follow_stop is None)
+    folder = win.panel.folders.add("Pets")
+    win.panel.move_to(["cats"], [], win.panel.folders.add("Big & small", folder))
+    assert "cats" in win._sorted_places()
+    return win
+
+
+def test_download_asks_where_and_remembers(win, tmp_path, monkeypatch):
+    base = tmp_path / "out"
+    asked = ask(win, monkeypatch, str(base / "Best of" / "2024"))
+    tick_one(win)
+    get(win)
+    assert asked == [str(base / "cats")]                    # suggests what it always did
+    assert len(os.listdir(base / "Best of" / "2024")) == 1 and not (base / "cats").exists()
+    assert len(win.model.saved) == 1
+    win.load()
+    wait(lambda: win.load_stop is None)
+    assert len(win.model.saved) == 1                        # looked for where they went
+    tick_one(win, 1)
+    get(win)
+    assert asked[1] == str(base / "Best of" / "2024")
+    win.settings.setValue("folder", str(tmp_path / "new"))  # moves along with the default folder
+    assert win._folder() == str(tmp_path / "new" / "Best of" / "2024")
+    ask(win, monkeypatch, str(tmp_path / "elsewhere"))
+    tick_one(win, 2)
+    get(win)
+    win.settings.setValue("folder", str(base))
+    assert win._folder() == str(tmp_path / "elsewhere")     # outside it: stays
+    ask(win, monkeypatch, str(base / "cats"))
+    tick_one(win, 3)
+    get(win)
+    assert win._asked_places() == {} and win._folder() == str(base / "cats")
+    win.settings.setValue("asked", "[broken")
+    assert win._folder() == str(base / "cats")
+
+
+def test_cancelling_the_question_downloads_nothing(win, tmp_path, monkeypatch):
+    ask(win, monkeypatch, None)
+    tick_one(win)
+    win._download_clicked()
+    assert win.download_stop is None and len(win.model.ticked) == 1
+    assert not (tmp_path / "out").exists() and win._asked_places() == {}
+
+
+def test_sorted_accounts_save_into_their_folder(pets, tmp_path, monkeypatch):
+    win, base = pets, tmp_path / "out"
+    asked = ask(win, monkeypatch, lambda suggested: suggested)
+    assert "saves into" in win.where.text() and win.where.text().endswith("Pets/Big & small/cats")
+    tick_one(win)
+    get(win)
+    assert not asked and len(os.listdir(base / "Pets" / "Big & small" / "cats")) == 1
+    win.settings.setValue("folder_per_account", "false")
+    tick_one(win, 1)
+    get(win)
+    assert not asked
+    assert sum(p.is_file() for p in (base / "Pets" / "Big & small").iterdir()) == 1
+    win.settings.setValue("save_by_folder", "false")        # asks again, as for anyone
+    tick_one(win, 2)
+    get(win)
+    assert asked == [str(base / "cats")] and len(os.listdir(base / "cats")) == 1
+    win._update()
+    assert "Asks where to save" in win.where.text()
+
+
+def test_accounts_not_followed_any_more_are_asked_about(pets, tmp_path, monkeypatch):
+    win = pets
+    win.client.follows = [core.Followed("dogs")]
+    win._sync_clicked()
+    wait(lambda: win.follow_stop is None)
+    asked = ask(win, monkeypatch, None)
+    tick_one(win)
+    win._download_clicked()
+    assert asked == [str(tmp_path / "out" / "cats")]
+
+
+def test_saved_marks_follow_the_folder(pets, tmp_path):
+    win = pets
+    tick_one(win)
+    get(win)
+    assert len(win.model.saved) == 1
+    win.panel.move_to(["cats"], [], win.panel.folders)      # out of its folder
+    assert win.disk_folder == str(tmp_path / "out" / "cats") and not win.model.saved
+    win.panel.move_to(["cats"], [], win.panel.folders.folders[0].folders[0])
+    assert len(win.model.saved) == 1
+    # sorted while downloading: this download finishes where it started
+    win._tick_all()
+    win._download_clicked()
+    win.panel.move_to(["cats"], [], win.panel.folders.folders[0])
+    assert win.disk_folder.endswith("Pets/Big & small/cats")
+    wait(lambda: win.download_stop is None, 20000)
+    assert len(os.listdir(tmp_path / "out" / "Pets" / "Big & small" / "cats")) == 22
+    assert win.disk_folder.endswith("Pets/cats") and not win.model.saved
+
+
+def test_folder_names_are_safe_on_disk():
+    assert core.disk_name("Art / Ink") == "Art - Ink"
+    assert core.disk_name("..") == "Folder" and core.disk_name(".hidden") == "hidden"
+    assert core.disk_name("../../etc") == "-..-etc"
+    assert core.disk_name("Föö & 🐈") == "Föö & 🐈"
+
+
+def test_save_window(win, tmp_path, monkeypatch):
+    monkeypatch.setattr(gui.Window, "_ask_where", REAL_ASK_WHERE)
+    base = tmp_path / "out"
+    (base / "Art").mkdir(parents=True)
+    (base / "note.txt").write_text("x")
+    seen = {}
+
+    def act(d):
+        save = d.buttons.button(d.buttons.StandardButton.Save)
+        seen["start"] = d.where.text(), d.note.text(), save.isEnabled()
+        d.where.setText("note.txt/deeper")                  # a file is in the way
+        seen["file"] = d.note.text(), save.isEnabled()
+        d.where.setText("/somewhere/else")
+        seen["absolute"] = d.folder()
+        d.where.setText("")
+        seen["empty"] = d.folder()
+        d.tree.setCurrentIndex(d.files.index(str(base / "Art")))
+        seen["picked"] = d.where.text(), d.note.text()
+        monkeypatch.setattr(gui.QFileDialog, "getExistingDirectory",
+                            lambda *a: seen.setdefault("from", a[-1]) and str(tmp_path))
+        d._elsewhere()
+        seen["outside"] = d.where.text()
+        d.where.setText("Art/New one")
+        QTest.keyClick(d.where, Qt.Key_Return)              # Enter saves
+    in_dialog(gui.SaveDialog, act)
+    tick_one(win)
+    get(win)
+    assert seen["start"][0] == "cats" and "a new folder" in seen["start"][1] and seen["start"][2]
+    assert "is a file" in seen["file"][0] and not seen["file"][1]
+    assert seen["absolute"] == "/somewhere/else" and seen["empty"] == str(base)
+    assert seen["picked"][0] == "Art" and "new folder" not in seen["picked"][1]
+    assert seen["from"] == str(base / "Art") and seen["outside"] == str(tmp_path)
+    assert len(os.listdir(base / "Art" / "New one")) == 1 and not (base / "cats").exists()
+
+
+def test_save_window_without_a_default_folder_yet(win, tmp_path, monkeypatch):
+    monkeypatch.setattr(gui.Window, "_ask_where", REAL_ASK_WHERE)
+    tick_one(win)
+    in_dialog(gui.SaveDialog, lambda d: press(d, d.buttons.StandardButton.Cancel))
+    win._download_clicked()
+    assert not (tmp_path / "out").exists() and win.download_stop is None and not win.asking
+    in_dialog(gui.SaveDialog, lambda d: press(d, d.buttons.StandardButton.Save))
+    get(win)
+    assert len(os.listdir(tmp_path / "out" / "cats")) == 1
+
+
+def test_settings_window(pets, tmp_path):
+    win, other = pets, tmp_path / "other"
+    (other / "Pets" / "Big & small").mkdir(parents=True)
+    (tmp_path / "file").write_text("x")
+
+    def cancel(d):
+        d.base.setText("/nowhere")
+        d.by_folder.setChecked(False)
+        press(d, d.buttons.StandardButton.Cancel)
+    in_dialog(gui.SettingsDialog, cancel)
+    QTest.mouseClick(win.settings_btn, Qt.LeftButton)
+    assert win._base() == str(tmp_path / "out") and win._is_on("save_by_folder")
+
+    def change(d):
+        ok = d.buttons.button(d.buttons.StandardButton.Ok)
+        assert d.by_folder.isChecked() and d.per_account.isChecked()
+        d.base.setText(str(tmp_path / "file"))
+        assert not ok.isEnabled()
+        d.base.setText(str(other))
+        assert "Art/someone" in d.note.text()
+        d.per_account.setChecked(False)
+        assert ok.isEnabled() and "Art/someone" not in d.note.text()
+        press(d, d.buttons.StandardButton.Ok)
+    in_dialog(gui.SettingsDialog, change)
+    win._show_settings()
+    assert win._folder() == str(other / "Pets" / "Big & small") == win.disk_folder
+    again = QSettings(win.settings.fileName(), QSettings.IniFormat)
+    win.settings.sync()
+    again.sync()
+    assert again.value("folder") == str(other) and again.value("folder_per_account") == "false"
+
+    def off(d):
+        d.by_folder.setChecked(False)
+        assert not d.per_account.isEnabled()
+        d.base.clear()                                      # empty: the usual place
+        press(d, d.buttons.StandardButton.Ok)
+    in_dialog(gui.SettingsDialog, off)
+    win._show_settings()
+    assert win._base() == gui.DEFAULT_OUT and win._sorted_places() == {}
+
+
+def test_update_waits_for_the_save_window(win, monkeypatch):
+    monkeypatch.setattr(gui, "get_update", lambda: "")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.Yes)
+    tick_one(win)
+    win.asking = True                   # the window is open
+    win._update_and_restart()
+    QTest.qWait(400)
+    assert win.isVisible() and win.updating
+    win.asking = False
+    wait(lambda: not win.isVisible())
+    assert win.restart
