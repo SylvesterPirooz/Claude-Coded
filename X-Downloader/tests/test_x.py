@@ -2606,3 +2606,349 @@ def test_untick_saved_in_the_right_click_menu(win, monkeypatch):
     win._context_menu(spot(win, 0))
     menus[-1]["Untick 2 saved"].trigger()
     assert win.model.ticked and not win.model.ticked & win.model.saved
+
+
+# ---------- new posts ----------
+
+@pytest.fixture
+def site(followed, monkeypatch):
+    """The Following list with accounts whose number of posts the test decides. An error in
+    place of a number is raised."""
+    posts = {"dogs": 10, "birds": 20, "cats_daily": 30}
+    asked = []
+
+    def post_count(self, account, stop):
+        asked.append(account.username)
+        n = posts[account.username]
+        if isinstance(n, Exception):
+            raise n
+        return n
+    plain_open = FakeClient.open
+
+    def open_(self, target, stop):
+        listing = plain_open(self, target, stop)
+        listing.total = posts.get(target[1])
+        return listing
+    monkeypatch.setattr(FakeClient, "post_count", post_count)
+    monkeypatch.setattr(FakeClient, "open", open_)
+    monkeypatch.setattr(core, "CHECK_PAUSE", (0, 0))
+    followed.site, followed.asked = posts, asked
+    adopt(followed)
+    return followed
+
+
+ALL = {"dogs", "birds", "cats_daily"}
+
+
+def check(win, *names):
+    """Check these accounts, or everyone, one by one."""
+    win.panel.check_wanted.emit(set(names or ALL))
+    wait(lambda: win.news_stop is None)
+    return win.panel.status.text()
+
+
+def light_blue(win, name):
+    """How much light blue text there is in a row of the list, right of the picture."""
+    lst = win.panel.list
+    lst.clearSelection()                    # the highlight is blue too
+    app.processEvents()
+    ratio = lst.devicePixelRatioF()
+    r = lst.visualRect(row_of(win, name)).adjusted(gui.AVATAR + 12, 0, 0, 0)
+    image = lst.viewport().grab(r).toImage()
+    want = gui.NEW_ON_LIGHT if lst.palette().color(gui.QPalette.Base).lightness() > 127 \
+        else gui.NEW_ON_DARK
+    near = 0
+    for y in range(image.height()):
+        for x in range(image.width()):
+            c = image.pixelColor(x, y)
+            near += (abs(c.red() - want.red()) + abs(c.green() - want.green())
+                     + abs(c.blue() - want.blue())) < 12
+    return near / ratio ** 2
+
+
+def open_account(win, name):
+    win._follow_chosen(name)
+    wait(lambda: win.listing is not None and win.listing.name == name and win.load_stop is None)
+
+
+def test_new_posts_text():
+    assert gui.new_posts(1) == "(1 New Post!)"
+    assert gui.new_posts(3) == "(3 New Posts!)" and gui.new_posts(1234) == "(1,234 New Posts!)"
+
+
+def test_new_posts_show_next_to_the_account(site):
+    win = site
+    assert "first check" in check(win)
+    assert win.panel.model.news == {} and not light_blue(win, "dogs")
+    win.site["dogs"] = 13
+    win.site["cats_daily"] = 31
+    assert "Checked 3 accounts. 2 have new posts." in check(win)
+    assert win.panel.model.news == {"dogs": 3, "cats_daily": 1}
+    assert light_blue(win, "dogs") > 10 and light_blue(win, "cats_daily") > 10
+    assert not light_blue(win, "birds")
+    win.site["dogs"] = 14
+    check(win)
+    assert win.panel.model.news["dogs"] == 4                # since it was opened, not checked
+
+
+def test_opening_an_account_clears_its_new_posts(site):
+    win = site
+    check(win)
+    win.site.update(dogs=13, birds=25)
+    check(win)
+    open_account(win, "dogs")
+    assert win.panel.model.news == {"birds": 5} and not light_blue(win, "dogs")
+    check(win)
+    assert win.panel.model.news == {"birds": 5}
+    win.site["dogs"] = 15
+    check(win)
+    assert win.panel.model.news == {"birds": 5, "dogs": 2}
+
+
+def test_opening_counts_as_the_first_check(site):
+    win = site
+    open_account(win, "dogs")
+    win.site["dogs"] = 12
+    assert check(win, "dogs") == "@dogs has 2 new posts."
+
+
+def test_a_failed_opening_keeps_the_new_posts(site, monkeypatch):
+    win = site
+    check(win)
+    win.site["dogs"] = 11
+    check(win)
+
+    def fail(self, limit, stop, on_media):
+        raise core.RateLimited("Slow down.")
+    monkeypatch.setattr(core.Listing, "read", fail)
+    open_account(win, "dogs")
+    assert win.panel.model.news == {"dogs": 1}
+
+
+def test_opening_a_single_post_keeps_the_new_posts(site):
+    win = site
+    check(win)
+    win.site["dogs"] = 11
+    check(win)
+    win.target.setText("https://x.com/dogs/status/123456")
+    real = FakeClient.open
+    win.client.open = lambda target, stop: real(win.client, ("post", "dogs"), stop)
+    win.load()
+    wait(lambda: win.listing is not None and win.load_stop is None)
+    assert win.listing.name == "dogs" and win.panel.model.news == {"dogs": 1}
+
+
+def test_new_posts_are_remembered(site):
+    win = site
+    check(win)
+    win.site["birds"] = 22
+    check(win)
+    path = win._posts_path("me")
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    again = gui.Window(win.settings)
+    again._adopt(win.client)
+    wait(lambda: again.follow_stop is None)
+    assert again.panel.model.news == {"birds": 2}
+    again.close()
+    with open(path, "w") as f:
+        f.write('{"broken": 1}')
+    assert core.PostCounts.load(path).entries == {}
+
+
+def test_renamed_accounts_keep_their_new_posts():
+    counts, old = core.PostCounts(), core.Followed("dogs", id="5")
+    counts.checked(core.Followed("dogs"), 10, 1.0)          # before its number was known
+    assert not counts.checked(old, 12, 2.0) and counts.new(old) == 2
+    assert counts.new(core.Followed("hounds", id="5")) == 2
+    assert counts.new(core.Followed("dogs", id="6")) == 0   # someone else took the name
+
+
+def test_counts_going_down():
+    counts, a = core.PostCounts(), core.Followed("dogs", id="5")
+    counts.checked(a, 10, 1.0)
+    counts.checked(a, 8, 2.0)                               # two were deleted
+    assert counts.new(a) == 0
+    counts.checked(a, 9, 3.0)
+    assert counts.new(a) == 1
+    counts.checked(a, 0, 4.0)                               # a glitch
+    counts.checked(a, 9, 5.0)
+    assert counts.new(a) == 1
+    counts.opened(a, None, 6.0)
+    assert counts.new(a) == 0
+    counts.opened(core.Followed("new", id="9"), None, 6.0)  # nothing known: nothing noted
+    assert "9" not in counts.entries
+
+
+def test_closed_folders_show_the_total(site):
+    win = site
+    pets = win.panel.folders.add("Pets")
+    wild = win.panel.folders.add("Wild", pets)
+    win.panel.move_to(["dogs"], [], pets)
+    win.panel.move_to(["birds"], [], wild)
+    check(win)
+    win.site.update(dogs=12, birds=23)
+    check(win)
+    assert win.panel.model.news_in(pets) == 5 and win.panel.model.news_in(wild) == 3
+    win.panel.list.expandAll()
+    assert not light_blue(win, "Pets") and light_blue(win, "dogs") > 10
+    win.panel.list.setExpanded(row_of(win, "Pets"), False)
+    assert light_blue(win, "Pets") > 10
+
+
+def test_long_names_leave_room_for_new_posts(site):
+    win = site
+    long = [core.Followed("a_very_long_account_name_30_x"[:20], name, True, True, id=str(i))
+            for i, name in enumerate(["Somebody With A Long Name Too", ""], 1)]
+    long[1] = core.Followed("b" * 20, "", True, True, id="2")
+    win.panel.set_accounts(long)
+    win.panel.show_news({a.username: 128 for a in long})
+    win.split.setSizes([600, 600])
+    whole = [light_blue(win, a.username) for a in long]
+    assert min(whole) > 10
+    win.split.setSizes([win.panel.minimumWidth(), 900])
+    app.processEvents()
+    assert win.panel.width() < 230
+    narrow = [light_blue(win, a.username) for a in long]
+    assert all(abs(n - w) <= 3 for n, w in zip(narrow, whole)), (narrow, whole)     # not cut off
+
+
+def test_right_click_checks_and_marks_as_seen(site):
+    win = site
+    menu = lambda: {a.text(): a for a in win.panel.menu().actions()}
+    pick(win, "dogs", "birds")
+    assert "Mark as seen" not in menu()
+    menu()["Check for new posts"].trigger()
+    wait(lambda: win.news_stop is None)
+    assert sorted(win.asked) == ["birds", "dogs"]           # only those
+    win.site.update(dogs=11, birds=21)
+    menu()["Check for new posts"].trigger()
+    wait(lambda: win.news_stop is None)
+    pick(win, "dogs")
+    menu()["Mark as seen"].trigger()
+    assert win.panel.model.news == {"birds": 1}
+    folder = win.panel.folders.add("Pets")
+    win.panel.move_to(["birds"], [], folder)
+    pick(win, "Pets")
+    win.asked.clear()
+    menu()["Check for new posts"].trigger()
+    wait(lambda: win.news_stop is None)
+    assert win.asked == ["birds"]
+
+
+def test_one_account_that_fails_doesnt_stop_the_check(site):
+    win = site
+    check(win)
+    win.site.update(birds=core.XError("It's gone."), dogs=11)
+    text = check(win)
+    assert "Checked 2 accounts. 1 has new posts. 1 couldn't be checked." in text
+    assert win.panel.model.news == {"dogs": 1} and len(win.asked) == 6
+    assert "It's gone." in check(win, "birds")
+
+
+def test_refusals_end_the_check(site):
+    win = site
+    win.site.update({n: core.RateLimited("Slow down.") for n in ALL})
+    assert check(win).startswith("Couldn't check: ") and len(win.asked) == 1
+    win.asked.clear()
+    win.site.update({n: core.LoginNeeded("Logged out.") for n in ALL})
+    assert "Logged out." in check(win) and len(win.asked) == 1 and win.client is None
+
+
+def test_no_internet_ends_the_check(site):
+    win = site
+    people = [core.Followed(f"p{i}") for i in range(9)]
+    sync(win, people)
+    win.site.update({a.username: core.XError("Offline.") for a in people})
+    win.site["p0"] = 1
+    text = check(win, *[a.username for a in people])
+    assert text.startswith("Couldn't check any further: Offline.") and len(win.asked) == 4
+
+
+def test_stopping_a_check(site, monkeypatch):
+    win = site
+    monkeypatch.setattr(core, "CHECK_PAUSE", (60, 60))
+    win.panel.check_wanted.emit(ALL)
+    wait(lambda: win.news_done == (1, 3))
+    assert win.panel.news_btn.text() == "Stop checking (1 of 3)"
+    QTest.mouseClick(win.panel.news_btn, Qt.LeftButton)
+    wait(lambda: win.news_stop is None, 2000)
+    assert win.panel.status.text().startswith("Stopped checking. Checked 1 account.")
+    assert win.panel.news_btn.text() == "Check for new posts" and len(win.asked) == 1
+
+
+def test_log_out_during_a_check(site, monkeypatch):
+    win = site
+    check(win)
+    path = win._posts_path("me")
+    assert os.path.exists(path)
+    monkeypatch.setattr(core, "CHECK_PAUSE", (0.3, 0.3))
+    win.panel.check_wanted.emit(ALL)
+    wait(lambda: win.news_done[0] == 1)
+    monkeypatch.setattr(core, "forget_login", lambda name: None)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.Yes)
+    win._log_out()
+    QTest.qWait(600)
+    assert not os.path.exists(path) and win.panel.model.news == {} and win.news_stop is None
+    assert not win.panel.news_btn.isEnabled()
+
+
+def test_new_posts_belong_to_one_login(site):
+    win = site
+    check(win)
+    win.site["dogs"] = 11
+    check(win)
+    other = FakeClient("other")
+    other.follows = [core.Followed("dogs")]
+    win._adopt(other)
+    wait(lambda: win.follow_stop is None)
+    assert win.panel.model.news == {}
+    adopt(win)
+    assert win.panel.model.news == {"dogs": 1}
+
+
+def test_sync_checks_everyone(site):
+    win = site
+    people = lambda **n: [core.Followed(name, id=str(i), posts=n.get(name, 5))
+                          for i, name in enumerate(sorted(ALL))]
+    sync(win, people())
+    assert "3 accounts · synced just now. This was the first check" in win.panel.status.text()
+    win.client.follows = people(dogs=7, birds=6)
+    QTest.mouseClick(win.panel.news_btn, Qt.LeftButton)
+    wait(lambda: win.follow_stop is None)
+    assert win.panel.model.news == {"dogs": 2, "birds": 1} and win.asked == []
+    assert "2 have new posts." in win.panel.status.text()
+    sync(win, [core.Followed("dogs", id="2")])              # X left the numbers out
+    assert "X left out how many" in win.panel.status.text()
+    assert win.panel.model.news == {"dogs": 2}
+
+
+def test_new_posts_from_xs_replies(x, tmp_path, monkeypatch):
+    """The window and the reader with everything but the network running for real."""
+    monkeypatch.setattr(core, "saved_logins", lambda: [])
+    monkeypatch.setattr(core, "CHECK_PAUSE", (0, 0))
+    old = {"rest_id": "30", "legacy": {"screen_name": "Old_Shape", "name": "Old",
+                                       "media_count": 4}}
+    cats = x.artist
+    x.follows = [([cats, old], "1"), ([person("birds", "20")], None)]
+    w = gui.Window(QSettings(str(tmp_path / "s.ini"), QSettings.IniFormat))
+    w._adopt(core.Client(COOKIES, "me"))
+    wait(lambda: w.follow_stop is None)
+    assert len(w.panel.model.accounts) == 3 and w.panel.model.news == {}
+    cats["tweet_counts"]["media_tweets"] = 23
+    old["legacy"]["media_count"] = 5
+    w.panel.news_btn.click()
+    wait(lambda: w.follow_stop is None)
+    assert w.panel.model.news == {"cats": 3, "old_shape": 1}
+    cats["tweet_counts"]["media_tweets"] = 24
+    w.panel.check_wanted.emit({"cats"})
+    wait(lambda: w.news_stop is None)
+    assert w.panel.status.text() == "@cats has 4 new posts."
+    w._follow_chosen("cats")
+    wait(lambda: w.listing is not None and w.load_stop is None)
+    assert w.model.rows and w.panel.model.news == {"old_shape": 1}
+    x.fail = ("UserByScreenName", lambda asked: reply(LIMIT, 429, "Too Many Requests",
+              x_rate_limit_remaining="0", x_rate_limit_reset=str(int(time.time()) + 9000)))
+    w.panel.check_wanted.emit({"cats", "birds"})
+    wait(lambda: w.news_stop is None)
+    assert "too many requests" in w.panel.status.text() and w.client is not None
+    w.close()

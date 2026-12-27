@@ -22,6 +22,7 @@ PySide6-Addons brings Qt's video player, used to play videos in the hover previe
 import gc
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -85,7 +86,7 @@ try:
         QSettings, QSize, QSortFilterProxyModel, QStringListModel, Qt, QTimer, QUrl, Signal,
     )
     from PySide6.QtGui import (
-        QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QImage,
+        QAction, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage,
         QKeySequence, QMovie, QPainter, QPainterPath, QPalette, QPen, QPixmap, QShortcut,
         QStandardItem, QStandardItemModel, QTransform,
     )
@@ -132,6 +133,7 @@ FOLLOWING_STALE = 24 * 3600  # the Following list syncs by itself when older tha
 AMOUNTS = [("50 posts", 50), ("100 posts", 100), ("250 posts", 250), ("1000 posts", 1000),
            ("every post", None)]
 ACCENT = QColor("#2f9e5b")
+NEW_ON_LIGHT, NEW_ON_DARK = QColor("#2f9fe0"), QColor("#7cc8ff")      # light blue
 
 MediaRole, SortRole = Qt.UserRole + 1, Qt.UserRole + 2
 FolderRole, CountRole = Qt.UserRole + 3, Qt.UserRole + 4
@@ -165,6 +167,15 @@ shows when the highlight has any</td></tr>
 <tr><td><b>Ctrl or Shift + click</b></td><td>Highlight several to move together</td></tr>
 <tr><td><b>Right-click</b></td><td>New folder, move to, rename, remove</td></tr>
 <tr><td><b>F2, Delete</b></td><td>Rename or remove a folder (you keep following everyone)</td></tr>
+</table>
+<h3>New posts</h3>
+<table cellpadding=3>
+<tr><td><b>(3 New Posts!)</b></td><td>Posts added since you last opened that account here,
+as far as they have pictures or videos. A
+closed folder shows the total of what's in it</td></tr>
+<tr><td><b>Check for new posts</b></td><td>Checks everyone, and so does Sync</td></tr>
+<tr><td><b>Right-click</b></td><td>Check only the highlighted accounts or folders, or mark them
+as seen</td></tr>
 </table>
 <h3>Other</h3>
 <table cellpadding=3>
@@ -218,6 +229,10 @@ def quiet_video_logs():
 
 def plural(n, word):
     return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+def new_posts(n):
+    return f"({n:,} New Post{'' if n == 1 else 's'}!)"
 
 
 class Bridge(QObject):
@@ -1139,6 +1154,7 @@ class FollowModel(QStandardItemModel):
         self.accounts = []
         self.folders = core.Folder()
         self.current = ""               # the account that's loaded, shown in bold
+        self.news = {}                  # username -> how many new posts, if there are any
         self.dragged = [], []
         self.mime = f"application/x-following-{os.getpid()}-{id(self)}"    # only this list's
 
@@ -1171,6 +1187,10 @@ class FollowModel(QStandardItemModel):
                 count += 1
             return rows, count
         self.invisibleRootItem().appendRows(fill(folders)[0])
+
+    def news_in(self, folder):
+        return sum(self.news[name] for f in folder.walk()
+                   for name in f.accounts & self.news.keys())
 
     def set_current(self, name):
         self.current = name or ""
@@ -1299,9 +1319,36 @@ class FollowDelegate(QStyledItemDelegate):
         painter.drawText(text, Qt.AlignRight | Qt.AlignVCenter, count)
         metrics = painter.fontMetrics()
         text.setRight(text.right() - metrics.horizontalAdvance(count) - 8)
+        news = 0 if view.isExpanded(index) else self.model.news_in(index.data(FolderRole))
+        if news:
+            used = metrics.horizontalAdvance(index.data())
+            if used + 6 + self._news_width(option, news) <= text.width():
+                self._news(painter, option, text.adjusted(used + 6, 0, 0, 0), news)
+            else:                           # no room next to the name: below it
+                half = text.height() // 2
+                self._news(painter, option, text.adjusted(0, half, 0, 0), news)
+                text.adjust(0, 0, 0, -half)
+            painter.setFont(option.font)
         painter.setPen(pal.color(QPalette.Text))
         painter.drawText(text, Qt.AlignLeft | Qt.AlignVCenter,
                          metrics.elidedText(index.data(), Qt.ElideRight, text.width()))
+
+    @staticmethod
+    def _small(font, bold=False):
+        font = QFont(font)
+        font.setPointSizeF(max(7.0, font.pointSizeF() * 0.85))
+        font.setBold(bold)
+        return font
+
+    def _news_width(self, option, count):
+        font = self._small(option.font, bold=True)
+        return QFontMetrics(font).horizontalAdvance(new_posts(count)) if count else 0
+
+    def _news(self, painter, option, rect, count):
+        dark = option.palette.color(QPalette.Base).lightness() < 128
+        painter.setFont(self._small(option.font, bold=True))
+        painter.setPen(NEW_ON_DARK if dark else NEW_ON_LIGHT)
+        painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, new_posts(count))
 
     def _account(self, painter, option, a):
         pal, r = option.palette, option.rect
@@ -1328,18 +1375,25 @@ class FollowDelegate(QStyledItemDelegate):
         painter.setFont(name)
         painter.setPen(pal.color(QPalette.Text))
         marks = (" 🔒" if a.is_private else "") + (" ✓" if a.is_verified else "")
-        first = text.adjusted(0, 0, 0, -text.height() // 2 if a.full_name else 0)
-        painter.drawText(first, Qt.AlignLeft | Qt.AlignVCenter, painter.fontMetrics().elidedText(
-            f"@{a.username}{marks}", Qt.ElideRight, text.width()))
+        metrics, line = painter.fontMetrics(), f"@{a.username}{marks}"
+        used, news = metrics.horizontalAdvance(line), self.model.news.get(a.username, 0)
+        wide = self._news_width(option, news)
+        below = bool(news) and used + 6 + wide > text.width()       # no room next to the name
+        first = text.adjusted(0, 0, 0, -text.height() // 2 if a.full_name or below else 0)
+        second = text.adjusted(0, text.height() // 2, 0, 0)
+        painter.drawText(first, Qt.AlignLeft | Qt.AlignVCenter,
+                         metrics.elidedText(line, Qt.ElideRight, text.width()))
+        if below:
+            self._news(painter, option, second, news)
+            second.setLeft(second.left() + wide + 6)
+        elif news:
+            self._news(painter, option, first.adjusted(used + 6, 0, 0, 0), news)
         if a.full_name:
-            small = QFont(option.font)
-            small.setPointSizeF(max(7.0, option.font.pointSizeF() * 0.85))
-            painter.setFont(small)
+            painter.setFont(self._small(option.font))
             painter.setPen(pal.color(QPalette.PlaceholderText))
-            second = text.adjusted(0, text.height() // 2, 0, 0)
             painter.drawText(second, Qt.AlignLeft | Qt.AlignVCenter,
                              painter.fontMetrics().elidedText(a.full_name, Qt.ElideRight,
-                                                              text.width()))
+                                                              second.width()))
 
 
 class FollowTree(QTreeView):
@@ -1377,6 +1431,8 @@ class FollowingPanel(QWidget):
     chosen = Signal(str)
     sync_clicked = Signal()
     folders_changed = Signal()
+    check_wanted = Signal(object)       # usernames to check for new posts, or None: everyone
+    seen_wanted = Signal(object)        # usernames whose new posts don't need showing any more
 
     def __init__(self, avatars):
         super().__init__()
@@ -1410,6 +1466,11 @@ class FollowingPanel(QWidget):
         self.model.current_changed.connect(self.list.viewport().update)
         # after the drag is over: this replaces the rows Qt is still working with
         self.model.dropped.connect(self.move_to, Qt.QueuedConnection)
+        self.news_btn = QPushButton("Check for new posts",
+                                    clicked=lambda: self.check_wanted.emit(None))
+        self.news_btn.setToolTip("See who posted since you last opened their account here")
+        self.news_btn.setAutoDefault(False)
+        self.can_check = False
         self.status = QLabel(wordWrap=True, textFormat=Qt.PlainText)
         self.status.setForegroundRole(QPalette.PlaceholderText)
         box = QVBoxLayout(self)
@@ -1417,6 +1478,7 @@ class FollowingPanel(QWidget):
         box.addLayout(head)
         box.addWidget(self.filter)
         box.addWidget(self.list, 1)
+        box.addWidget(self.news_btn)
         box.addWidget(self.status)
         self.setMinimumWidth(180)
 
@@ -1485,6 +1547,10 @@ class FollowingPanel(QWidget):
 
     def usernames(self):
         return [a.username for a in self.model.accounts]
+
+    def show_news(self, news):
+        self.model.news = news
+        self.list.viewport().update()
 
     def _filtered(self, *_):
         self.proxy.set_text(self.filter.text())
@@ -1572,6 +1638,13 @@ class FollowingPanel(QWidget):
         if len(names) == 1 and not folders:
             menu.addAction(f"Open @{names[0]}", lambda: self.chosen.emit(names[0]))
         if names or folders:
+            everyone = set(names).union(*(f.accounts for m in folders for f in m.walk()))
+            everyone &= set(self.usernames())
+            check = menu.addAction("Check for new posts", lambda: self.check_wanted.emit(everyone))
+            check.setEnabled(self.can_check and bool(everyone))
+            if everyone & self.model.news.keys():
+                menu.addAction("Mark as seen", lambda: self.seen_wanted.emit(everyone))
+            menu.addSeparator()
             to = menu.addMenu("Move to")
             to.addAction("New folder…", lambda: self.new_folder(None, names, folders))
             to.addSeparator()
@@ -1832,6 +1905,10 @@ class Window(QMainWindow):
         self.animations = PixmapCache(ANIMATIONS_KEPT,
                                       lambda source: self.previews.items.pop(source, None))
         self.follow_stop = None         # Event while the Following list syncs
+        self.news_stop = None           # Event while accounts are checked for new posts
+        self.news_done = 0, 0           # how many of how many, meanwhile
+        self.post_counts = core.PostCounts()
+        self.unseen = None              # listing of an account just opened, until posts show
         self.disk_folder = None         # where the model's saved marks come from
         self.follow_client = None       # whose list the Following panel shows
         self.updating = False           # getting newer libraries
@@ -1953,6 +2030,8 @@ class Window(QMainWindow):
         self.panel.chosen.connect(self._follow_chosen)
         self.panel.sync_clicked.connect(self._sync_clicked)
         self.panel.folders_changed.connect(self._save_folders)
+        self.panel.check_wanted.connect(self._check_clicked)
+        self.panel.seen_wanted.connect(self._mark_seen)
         self.panel.setContentsMargins(8, 8, 0, 8)
         self.split = QSplitter()
         self.split.addWidget(self.panel)
@@ -2052,6 +2131,12 @@ class Window(QMainWindow):
         self.panel.sync_btn.setText("Stop" if syncing else "Sync")
         self.panel.sync_btn.setEnabled(not self.follow_stop.is_set() if syncing
                                        else bool(self.client) and not self.checking)
+        news = self.news_stop
+        self.panel.can_check = (bool(self.client and self.panel.model.accounts)
+                                and not self.checking and not news and not syncing)
+        self.panel.news_btn.setText("Stop checking ({:,} of {:,})".format(*self.news_done) if news
+                                    else "Check for new posts")
+        self.panel.news_btn.setEnabled(not news.is_set() if news else self.panel.can_check)
 
         parts = []
         if self.model.rows:
@@ -2230,12 +2315,15 @@ class Window(QMainWindow):
         # sorting everyone again is a lot of work, and the question above says so.
         if self.follow_client and self.follow_client.username == name:
             self._stop_sync()
-            self.follow_client = None
+            self._stop_news()
+            self.follow_client, self.post_counts = None, core.PostCounts()
             self.panel.set_accounts([], core.Folder())
+            self.panel.show_news({})
             self.panel.status.setText("Log in to see the accounts you follow.")
             self.names.setStringList([])
             self._recheck(always=False)
         core.forget_following(self._following_path(name))
+        core.forget_following(self._posts_path(name))
         self.say(f"Logged out {name}.")
         self._update()
 
@@ -2243,6 +2331,9 @@ class Window(QMainWindow):
     def _following_path(self, name):
         return core.following_file(os.path.dirname(os.path.abspath(self.settings.fileName())),
                                    name)
+
+    def _posts_path(self, name):
+        return core.posts_file(os.path.dirname(os.path.abspath(self.settings.fileName())), name)
 
     def _folders_path(self, name):
         return core.folders_file(os.path.dirname(os.path.abspath(self.settings.fileName())), name)
@@ -2266,7 +2357,9 @@ class Window(QMainWindow):
                     self._sync(auto=True)
             return
         self._stop_sync()
+        self._stop_news()
         self.follow_client = client
+        self.post_counts = core.PostCounts.load(self._posts_path(client.username))
         when, accounts = core.load_following(self._following_path(client.username))
         folders, problem = core.load_folders(self._folders_path(client.username))
         self._show_accounts(accounts, when, folders)
@@ -2277,6 +2370,7 @@ class Window(QMainWindow):
 
     def _show_accounts(self, accounts, when, folders=None):
         self.panel.set_accounts(accounts, folders)
+        self._show_news()
         self.panel.model.set_current(self.listing.name if self.listing else "")
         self.names.setStringList([a.username for a in self.panel.model.accounts])
         if when is None:
@@ -2352,7 +2446,17 @@ class Window(QMainWindow):
         if mine and accounts is not None:
             if self.panel.folders.follow_renames(earlier, accounts):
                 self._save_folders()
+            counted = [a for a in accounts if a.posts is not None]
+            first = sum(self.post_counts.checked(a, a.posts, when) for a in counted)
             self._show_accounts(accounts, when)
+            if counted:
+                self._news_changed()
+                self.panel.status.setText(
+                    f"{self.panel.status.text()}. "
+                    + self._checked_text(len(counted), len(self.panel.model.news), first))
+            elif accounts:
+                self.panel.status.setText(f"{self.panel.status.text()}. X left out how many posts "
+                                          "they have. Right-click an account to check it by itself.")
         elif mine and error:
             before, _ = core.load_following(self._following_path(client.username))
             known = f" Showing the list from {ago(before)}." if before else ""
@@ -2371,6 +2475,148 @@ class Window(QMainWindow):
                 self.say(str(error))
             else:
                 self.log_in(str(error))
+
+    # ----- new posts -----
+    def _show_news(self):
+        news = {a.username: self.post_counts.new(a) for a in self.panel.model.accounts}
+        self.panel.show_news({name: n for name, n in news.items() if n})
+
+    def _news_changed(self):
+        self._show_news()
+        try:
+            self.post_counts.save(self._posts_path(self.follow_client.username))
+        except OSError as e:
+            self.say(f"Couldn't save which posts are new: {e.strerror or e}")
+
+    def _check_clicked(self, names):
+        if self.news_stop:
+            if names is None:               # the button, which says Stop now
+                self.news_stop.set()
+                self._update()
+            return
+        if not self.panel.can_check:
+            return
+        if names is None:
+            self._sync()                    # X's answer has everyone's number of posts in it
+            return
+        client = self.client
+        if self.follow_client is not client:
+            self._following_for(client, sync=False)
+        accounts = [a for a in self.panel.model.accounts if a.username in names]
+        if accounts:
+            self._check_posts(client, accounts)
+
+    def _check_posts(self, client, accounts):
+        """Ask how many posts these accounts have, one after the other."""
+        stop = self.news_stop = threading.Event()
+        login = client.version
+        self.news_done = 0, len(accounts)
+        reached, first = [], []
+        self._update()
+
+        def counted(account, count):
+            if stop is not self.news_stop:
+                return                      # logged out or another login meanwhile
+            self.news_done = self.news_done[0] + 1, len(accounts)
+            if count is not None:
+                reached.append(account)
+                if self.post_counts.checked(account, count, time.time()):
+                    first.append(account)
+                self._news_changed()
+            self._update()
+
+        def work():
+            error, failed, in_a_row = None, 0, 0
+            for i, account in enumerate(accounts):
+                if stop.is_set() or (i and stop.wait(random.uniform(*core.CHECK_PAUSE))):
+                    break
+                count = None
+                try:
+                    count = client.post_count(account, stop)
+                    in_a_row = 0
+                except core.Cancelled:
+                    break
+                except Exception as e:
+                    failed, in_a_row = failed + 1, in_a_row + 1
+                    # One account may be gone. Several in a row means it's not about them.
+                    if (isinstance(e, (core.LoginNeeded, core.RateLimited)) or in_a_row == 3
+                            or len(accounts) == 1):
+                        error = e
+                        break
+                else:
+                    failed += count is None
+                self.bridge(lambda a=account, n=count: counted(a, n))
+            self.bridge(lambda: self._checked(stop, client, login, accounts, reached,
+                                              len(first), failed, error))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _checked(self, stop, client, login, accounts, reached, first, failed, error):
+        """The check is over. reached: the accounts it got a number for."""
+        if stop is not self.news_stop:
+            return
+        self.news_stop = None
+        found = sum(a.username in self.panel.model.news for a in reached)
+        summary = (f"Checked {plural(len(reached), 'account')}. "
+                   + self._checked_text(len(reached), found, first, 0 if error else failed)
+                   if reached else "")
+        if error:
+            text = (str(error) if isinstance(error, core.XError)
+                    else f"Unexpected problem: {type(error).__name__}: {error}")
+            text = f"Couldn't check{' any further' if reached else ''}: {text} {summary}".strip()
+        elif len(accounts) == 1 and (reached or failed):
+            a = accounts[0]
+            n = self.panel.model.news.get(a.username, 0)
+            text = (f"X didn't say how many posts @{a.username} has." if failed else
+                    f"First check of @{a.username}. Posts added from now on will show as new."
+                    if first else f"@{a.username} has {plural(n, 'new post')}." if n else
+                    f"@{a.username} has no new posts since you last opened it here.")
+        else:
+            text = summary or (f"{plural(failed, 'account')} couldn't be checked."
+                               if failed else "")
+            if stop.is_set():
+                text = f"Stopped checking. {text}".strip()
+        self.panel.status.setText(text)
+        self._update()
+        if (isinstance(error, core.LoginNeeded) and client is self.client
+                and client.version == login):  # not a login renewed since
+            self.client = None              # no window about it: this may have run for a while
+            self.say(str(error))
+            self._update()
+
+    @staticmethod
+    def _checked_text(done, found, first, failed=0):
+        if first == done:
+            text = "This was the first check, so posts added from now on will show as new."
+        else:
+            text = (f"{found:,} {'has' if found == 1 else 'have'} new posts." if found
+                    else "No new posts.")
+            if first:
+                text += f" {first:,} checked for the first time: their new posts show from now on."
+        if failed:
+            text += f" {failed:,} couldn't be checked."
+        return text
+
+    def _mark_seen(self, names):
+        for a in self.panel.model.accounts:
+            if a.username in names:
+                self.post_counts.opened(a, None, time.time())
+        self._news_changed()
+
+    def _mark_opened(self):
+        """Posts of the account that was opened are on screen, so they aren't new any more."""
+        listing, self.unseen = self.unseen, None
+        if (listing is None or self.follow_client is None
+                or listing.client.username != self.follow_client.username):
+            return
+        for a in self.panel.model.accounts:
+            if a.username == listing.name:
+                self.post_counts.opened(a, listing.total, time.time())
+                self._news_changed()
+
+    def _stop_news(self):
+        if self.news_stop:
+            self.news_stop.set()
+            self.news_stop = None
 
     def _follow_chosen(self, name):
         if self.load_stop and self.listing and self.listing.name == name:
@@ -2440,6 +2686,7 @@ class Window(QMainWindow):
         self.thumbs.items.clear()
         self.failures.clear()
         self.listing = None
+        self.unseen = None
         self.model.clear()
         self.panel.model.set_current("")
         self.view.last_check = None
@@ -2468,7 +2715,8 @@ class Window(QMainWindow):
                     listing = client.open(target, stop)
                     folder = places(listing.name)
                     files = core.saved_files(folder)
-                    self.bridge(lambda: self._opened(listing, folder, files))
+                    whole = target[0] == "profile"      # not a single post
+                    self.bridge(lambda: self._opened(listing, folder, files, whole))
                 listing.read(limit, stop, lambda m: self.bridge(lambda: self._add(m)))
                 try:
                     listing.client.save_login()          # X renews the cookie as it goes
@@ -2481,8 +2729,9 @@ class Window(QMainWindow):
             self.bridge(lambda: self._read_done(error, client, login))
         threading.Thread(target=work, daemon=True).start()
 
-    def _opened(self, listing, folder, files):
+    def _opened(self, listing, folder, files, whole=False):
         self.listing, self.disk_folder = listing, folder
+        self.unseen = listing if whole else None
         self.model.on_disk = files
         self.panel.model.set_current(listing.name)
         self._recheck(always=False)         # it may have been sorted into a folder meanwhile
@@ -2502,6 +2751,8 @@ class Window(QMainWindow):
         top = QPersistentModelIndex(top) if top is not None and top.isValid() else None
         y = self.view.visualRect(self.proxy.index(top.row(), 0)).y() if top else 0
         self.model.check_disk(self.model.add(media))
+        if media:
+            self._mark_opened()
         if top and top.isValid():
             self.view.doItemsLayout()
             moved = self.view.visualRect(self.proxy.index(top.row(), 0)).y() - y
@@ -2516,6 +2767,8 @@ class Window(QMainWindow):
         self.incoming_timer.stop()
         self._show_incoming()
         listing = self.listing
+        if not error:
+            self._mark_opened()             # there may have been nothing to show
         if listing:
             text = f"{plural(listing.loaded, 'post')} loaded, {plural(len(self.model.rows), 'file')}."
             if listing.unreadable:
@@ -2904,7 +3157,8 @@ class Window(QMainWindow):
         self.settings.sync()
         self.bridge.closed = True
         self.preview.dismiss()
-        for stop in (self.checking, self.load_stop, self.download_stop, self.follow_stop):
+        for stop in (self.checking, self.load_stop, self.download_stop, self.follow_stop,
+                     self.news_stop):
             if stop:
                 stop.set()
         self.images.close()

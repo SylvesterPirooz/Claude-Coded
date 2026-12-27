@@ -31,6 +31,7 @@ from gallery_dl.extractor import twitter
 IMAGE_EXTS = ("jpg", "jpeg", "webp", "png", "gif", "heic", "avif")
 VIDEO_EXTS = ("mp4", "mov", "webm", "m4v")
 DOWNLOAD_TRIES = 3
+CHECK_PAUSE = 1, 2          # s between accounts when checking for new posts
 CAPTION_MAX = 100           # letters of a caption used as a folder name
 PAGE = 50                   # posts or accounts asked for at a time
 UNREADABLE_PAGES = 3        # pages with nothing but hidden or deleted posts to read past
@@ -238,6 +239,7 @@ class Followed:
     is_verified: bool = False
     pic_url: str = ""
     id: str = field(default="", compare=False)     # stays the same when the username changes
+    posts: int | None = field(default=None, compare=False)      # with pictures or videos
 
     @classmethod
     def from_user(cls, user):
@@ -255,7 +257,8 @@ class Followed:
                    bool(user.get("is_blue_verified") or checks.get("verified")
                         or checks.get("verified_type")),
                    str(pic).replace("_normal.", "_bigger."),
-                   str(user.get("rest_id") or old.get("id_str") or ""))
+                   str(user.get("rest_id") or old.get("id_str") or ""),
+                   _count(user, "tweet_counts", "media_tweets", "media_count"))
 
     @classmethod
     def from_json(cls, d):
@@ -632,6 +635,10 @@ class Client:
         self.keep_cookies(reader, version)
         return Listing(self, name, user_id, total, posts)
 
+    def post_count(self, account, stop):
+        """How many posts with pictures or videos an account has, or None if X doesn't say."""
+        return self.open(("profile", account.username), stop).total
+
     def following(self, stop, progress=None, notify=None):
         """Every account this login follows. progress(count) is called now and then, and
         notify(text) when there's a wait."""
@@ -891,6 +898,79 @@ def forget_following(path):
         os.remove(path)
     except FileNotFoundError:
         pass
+
+
+# ---------- new posts ----------
+
+CHECKED_LATELY = 3600       # s; checking everyone skips accounts checked more recently
+
+
+class PostCounts:
+    """How many posts the followed accounts had when last opened here, and when last checked.
+    The difference is what's new."""
+
+    def __init__(self, entries=None):
+        self.entries = entries or {}    # account number -> [posts when opened, posts now, when]
+
+    @staticmethod
+    def _key(account):
+        return account.id or f"@{account.username}"
+
+    def _entry(self, account):
+        """Also finds what was noted before the account's number was known."""
+        old = self.entries.pop(f"@{account.username}", None) if account.id else None
+        if old:
+            self.entries.setdefault(account.id, old)
+        return self.entries.get(self._key(account))
+
+    def new(self, account):
+        entry = self._entry(account)
+        return max(0, entry[1] - entry[0]) if entry else 0
+
+    def checked(self, account, count, when):
+        """Note how many posts there are now. True if it's the first time, when nothing can be
+        called new yet."""
+        entry = self._entry(account)
+        if entry is None:
+            self.entries[self._key(account)] = [count, count, when]
+            return True
+        entry[2] = when
+        if count or not entry[1]:       # a sudden 0 is far more likely a glitch than the truth
+            entry[0], entry[1] = min(entry[0], count), count    # fewer: some were deleted
+        return False
+
+    def opened(self, account, count, when):
+        """Its posts were looked at. count: how many there are, or None if that's not known."""
+        entry = self._entry(account)
+        if entry is None:
+            if count is not None:
+                self.checked(account, count, when)
+            return
+        entry[0] = entry[1] = max(entry[1], count or 0)
+
+    def due(self, accounts, now):
+        """Those not checked lately, the longest ago first."""
+        def when(account):
+            entry = self._entry(account)
+            return entry[2] if entry else 0
+        return sorted((a for a in accounts if not 0 <= now - when(a) < CHECKED_LATELY), key=when)
+
+    @classmethod
+    def load(cls, path):
+        """Starts over if the file is missing or damaged: the next check fills it again."""
+        try:
+            with open(path, encoding="utf-8") as f:
+                return cls({str(k): [int(seen), int(now), float(when)]
+                            for k, (seen, now, when) in json.load(f).items()})
+        except (OSError, ValueError, TypeError, AttributeError):
+            return cls()
+
+    def save(self, path):
+        _write_private(path, self.entries)
+
+
+def posts_file(folder, username):
+    return os.path.join(folder, f"posts-{username}.json")
 
 
 # ---------- folders for the accounts you follow ----------
