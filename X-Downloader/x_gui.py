@@ -412,6 +412,29 @@ class MediaModel(QAbstractListModel):
         self.on_disk = {}               # what core.saved_files found
         self.paths = {}                 # key -> the saved file, for the preview
 
+    def post_folders(self, media, folder):
+        """{post: its own folder in there}, for the posts with several pictures."""
+        homes, users = {}, {}       # users: folder -> the posts with pictures in it
+        for (stem, _), path in self.on_disk.items():
+            slide = core.SLIDE_RE.fullmatch(stem)
+            if slide and os.path.dirname(path) != folder:
+                users.setdefault(os.path.dirname(path).casefold(), set()).add(slide[1])
+        for (post, _), path in self.paths.items():
+            if os.path.dirname(path) != folder:
+                homes[post] = os.path.dirname(path)     # the rest of it joins, whatever the name
+        for m in media:
+            if m.count < 2 or m.post in homes:
+                continue
+            name = m.folder_name
+            for extra in ("", m.date_name[:10], m.date_name, m.post):
+                path = os.path.join(folder, f"{name} ({extra})" if extra else name)
+                others = users.setdefault(path.casefold(), set())
+                if others <= {m.post}:
+                    break                   # not another post with the same caption
+            others.add(m.post)
+            homes[m.post] = path
+        return {m.post: homes[m.post] for m in media if m.count > 1}
+
     def check_disk(self, media):
         """Mark the ones that are in the folder already."""
         found = set()
@@ -2789,13 +2812,15 @@ class Window(QMainWindow):
         self.bar.show()
         self.say(f"Downloading {plural(len(todo), 'file')} into {folder}…")
         self._update()
+        posts = self.model.post_folders(todo, folder)
+        new = [p for p in set(posts.values()) if not os.path.exists(p)]
 
         def one(m):
             if stop.is_set():
                 return
             path = None
             try:
-                path = core.download(m, folder, stop)
+                path = core.download(m, posts.get(m.post, folder), stop)
                 error = None
             except core.Cancelled:
                 return
@@ -2806,6 +2831,11 @@ class Window(QMainWindow):
         def work():
             with ThreadPoolExecutor(DOWNLOAD_THREADS) as pool:
                 list(pool.map(one, todo))
+            for path in new:
+                try:
+                    os.rmdir(path)          # only goes if nothing could be saved in it
+                except OSError:
+                    pass
             self.bridge(self._download_done)
         self.download_thread = threading.Thread(target=work, daemon=True)
         self.download_thread.start()

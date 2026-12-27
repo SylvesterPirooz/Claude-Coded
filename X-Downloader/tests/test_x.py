@@ -417,6 +417,11 @@ def test_hover_preview(win):
 
 # ---------- downloading ----------
 
+def saved_in(folder):
+    """Every file in there, slides in their own folders included."""
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
+
+
 def get(win):
     win._download_clicked()
     wait(lambda: win.download_stop is None, 20000)
@@ -426,8 +431,9 @@ def test_download(win, tmp_path):
     win._tick_all()
     get(win)
     folder = tmp_path / "out" / "cats"
-    files = sorted(os.listdir(folder))
+    files = saved_in(folder)
     assert len(files) == 22 and not win.model.ticked
+    assert len([f for f in files if f.startswith("a cat/")]) == 3    # the post with 3 pictures
     assert f"{FIRST}.jpg" in files
     assert sum(f.endswith(("_1.jpg", "_2.jpg", "_3.jpg")) for f in files) == 3
     assert sum(f.endswith(".mp4") for f in files) == 1
@@ -2285,7 +2291,7 @@ def test_saved_marks_follow_the_folder(pets, tmp_path):
     win.panel.move_to(["cats"], [], win.panel.folders.folders[0])
     assert win.disk_folder.endswith("Pets/Big & small/cats")
     wait(lambda: win.download_stop is None, 20000)
-    assert len(os.listdir(tmp_path / "out" / "Pets" / "Big & small" / "cats")) == 22
+    assert len(saved_in(tmp_path / "out" / "Pets" / "Big & small" / "cats")) == 22
     assert win.disk_folder.endswith("Pets/cats") and not win.model.saved
 
 
@@ -2394,3 +2400,122 @@ def test_update_waits_for_the_save_window(win, monkeypatch):
     win.asking = False
     wait(lambda: not win.isVisible())
     assert win.restart
+
+
+# ---------- posts with several pictures ----------
+
+def load_posts(win, *structs):
+    win.client.structs = list(structs)
+    win.load()
+    wait(lambda: win.load_stop is None)
+
+
+def slide(caption, taken=BASE, count=6):
+    return core.Media("5", 1, count, taken, False, False, False, "f", "p", "t", caption=caption)
+
+
+def test_slides_go_into_a_folder_named_after_the_caption(win, web, tmp_path):
+    folder = tmp_path / "out" / "cats"
+    load_posts(win, struct(web, 1, BASE, slides=3, caption="Day 1: at the beach\n\n#sea #sun"),
+               struct(web, 2, BASE - 50, caption="just one"),
+               struct(web, 3, BASE - 86400, slides=2, caption=""))
+    win._tick_all()
+    get(win)
+    beach = "Day 1- at the beach #sea #sun"
+    assert saved_in(folder) == sorted([
+        *(f"{beach}/2023-11-14_22-13-20_UTC_{post_id(1, BASE)}_{n}.jpg" for n in (1, 2, 3)),
+        f"2023-11-14_22-12-30_UTC_{post_id(2, BASE - 50)}.jpg",     # one picture stays outside
+        *(f"2023-11-13_22-13-20_UTC/2023-11-13_22-13-20_UTC_{post_id(3, BASE - 86400)}_{n}.jpg"
+          for n in (1, 2))])
+    assert len(win.model.saved) == 6
+    win.load()                                              # recognised next time
+    wait(lambda: win.load_stop is None)
+    assert len(win.model.saved) == 6
+    assert beach in win.model.paths[(post_id(1, BASE), 2)]
+
+
+def test_later_slides_join_the_rest_of_the_post(win, web, tmp_path):
+    folder = tmp_path / "out" / "cats"
+    load_posts(win, struct(web, 1, BASE, slides=3, caption="Before"))
+    tick_one(win)
+    get(win)
+    load_posts(win, struct(web, 1, BASE, slides=3, caption="Edited since"))
+    assert win.model.saved == {(post_id(1, BASE), 1)}
+    win._tick_all()
+    get(win)
+    assert {os.path.dirname(f) for f in saved_in(folder)} == {"Before"}
+    assert len(saved_in(folder)) == 3
+
+
+def test_posts_with_the_same_caption_get_their_own_folders(win, web, tmp_path):
+    folder = tmp_path / "out" / "cats"
+    same = [struct(web, n, BASE - ago, slides=2, caption="Cat" if n != 3 else "CAT")
+            for n, ago in ((1, 0), (2, 0), (3, 60), (4, 86400 * 3))]
+    load_posts(win, *same[:1])
+    win._tick_all()
+    get(win)
+    load_posts(win, *same)
+    assert len(win.model.saved) == 2
+    win._tick_all()
+    get(win)
+    homes = {}
+    for f in folder.rglob("*.jpg"):
+        homes.setdefault(f.parent.name, set()).add(f.stem.split("_")[3])
+    assert homes.pop("Cat") == {post_id(1, BASE)}
+    assert len(homes) == 3 and all(len(posts) == 1 for posts in homes.values())
+    assert "Cat (2023-11-11)" in homes
+    win.load()
+    wait(lambda: win.load_stop is None)
+    assert len(win.model.saved) == 8
+
+
+def test_slides_saved_before_there_were_folders_still_count(win, web, tmp_path):
+    folder = tmp_path / "out" / "cats"
+    folder.mkdir(parents=True)
+    load_posts(win, struct(web, 1, BASE, slides=3, caption="Trip"))
+    (folder / f"{shown(win)[0].stem}.jpg").write_bytes(b"x")
+    (folder / "Something else").mkdir()
+    (folder / "Something else" / f"{FIRST}.jpg").write_bytes(b"x")   # from a post with only one
+    win._recheck()
+    assert win.model.saved == {(post_id(1, BASE), 1)}
+    win._tick_all()
+    get(win)
+    assert len(saved_in(folder / "Trip")) == 2
+
+
+def test_failed_slides_leave_no_empty_folder(win, web, tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "DOWNLOAD_TRIES", 1)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: None)
+    load_posts(win, struct(web, 1, BASE, slides=2, caption="Trip"))
+    for i, m in enumerate(win.model.rows):
+        win.model.rows[i] = core.Media(**{**m.__dict__, "file_url": f"{web}/short/0/1.jpg"})
+    win._tick_all()
+    get(win)
+    assert len(win.model.ticked) == 2 and not (tmp_path / "out" / "cats" / "Trip").exists()
+
+
+@pytest.mark.parametrize("caption,name", [
+    ("  Two\n\nlines\t here ", "Two lines here"),
+    ('What? "This" <is> a|b*c', "What This is abc"),
+    ("a/b\\c", "a-b-c"),
+    ("../../etc/passwd", "-..-etc-passwd"),
+    ("...", "2023-11-14_22-13-20_UTC"),
+    ("???", "2023-11-14_22-13-20_UTC"),
+    ("The end...", "The end"),
+    ("New https://t.co/abc12 prints: https://t.co/x", "New prints"),
+    ("https://t.co/abc12", "2023-11-14_22-13-20_UTC"),
+    ("half \ud83d of one", "half of one"),
+    ("👨\u200d👩\u200d👧 family", "👨\u200d👩\u200d👧 family"),
+])
+def test_captions_as_folder_names(caption, name, tmp_path):
+    assert slide(caption).folder_name == name
+    (tmp_path / name).mkdir()
+
+
+def test_long_captions_are_cut_between_words(tmp_path):
+    name = slide("word " * 200).folder_name
+    assert name.endswith("word") and 90 < len(name) <= 100
+    for text in ("x" * 500, "🐈" * 500, "é" * 500):
+        name = slide(text).folder_name
+        assert 40 < len(name) <= 100 and len(name.encode()) <= 180
+        (tmp_path / f"{name} (2023-11-14_22-13-20_UTC)").mkdir()

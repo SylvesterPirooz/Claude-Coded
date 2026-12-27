@@ -376,6 +376,30 @@ class MediaModel(QAbstractListModel):
             return longer
         return m.stem if self.stems.setdefault(name, m.key) == m.key else longer
 
+    def post_folders(self, media, folder):
+        """{post: its own folder in there}, for the posts with several slides."""
+        homes, users = {}, {}       # users: folder -> the posts with slides in it
+        for (stem, _), path in getattr(self.on_disk, "paths", {}).items():
+            slide = core.SLIDE_RE.fullmatch(stem)
+            if slide and os.path.dirname(path) != folder:
+                users.setdefault(os.path.dirname(path).casefold(), set()).add(
+                    (self.on_disk.get((stem, _)), slide[1]))
+        for (post, _), path in self.paths.items():
+            if os.path.dirname(path) != folder:
+                homes[post] = os.path.dirname(path)     # the rest of it joins, whatever the name
+        for m in media:
+            if m.count < 2 or m.shortcode in homes:
+                continue
+            name = m.folder_name
+            for extra in ("", m.date_name[:10], m.date_name, m.shortcode):
+                path = os.path.join(folder, f"{name} ({extra})" if extra else name)
+                others = users.setdefault(path.casefold(), set())
+                if all(day == m.date_name and post in ("", m.shortcode) for post, day in others):
+                    break                   # not another post with the same caption
+            others.add((m.shortcode, m.date_name))
+            homes[m.shortcode] = path
+        return {m.shortcode: homes[m.shortcode] for m in media if m.count > 1}
+
     def check_disk(self, media):
         """Mark the ones that are in the folder already."""
         found, paths = set(), getattr(self.on_disk, "paths", {})
@@ -2801,13 +2825,15 @@ class Window(QMainWindow):
         self._update()
         client, tally = self.client, self.tally
         names = {m.key: self.model.stem(m) for m in todo}
+        posts = self.model.post_folders(todo, folder)
+        new = [p for p in set(posts.values()) if not os.path.exists(p)]
 
         def one(m):
             if stop.is_set():
                 return
             path = None
             try:
-                path = core.download(m, folder, stop,
+                path = core.download(m, posts.get(m.shortcode, folder), stop,
                                      (lambda x: client.refresh(x, stop)) if client else None,
                                      names[m.key])
                 error = None
@@ -2824,6 +2850,11 @@ class Window(QMainWindow):
         def work():
             with ThreadPoolExecutor(DOWNLOAD_THREADS) as pool:
                 list(pool.map(one, todo))
+            for path in new:
+                try:
+                    os.rmdir(path)          # only goes if nothing could be saved in it
+                except OSError:
+                    pass
             self.bridge(self._download_done)
         self.download_thread = threading.Thread(target=work, daemon=True)
         self.download_thread.start()
