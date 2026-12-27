@@ -2519,3 +2519,90 @@ def test_long_captions_are_cut_between_words(tmp_path):
         name = slide(text).folder_name
         assert 40 < len(name) <= 100 and len(name.encode()) <= 180
         (tmp_path / f"{name} (2023-11-14_22-13-20_UTC)").mkdir()
+
+
+# ---------- unticking what's saved already ----------
+
+def save_first(win, count):
+    """Save the first few pictures, then highlight nothing."""
+    click(win, spot(win, 0))
+    click(win, spot(win, count - 1), Qt.ShiftModifier)
+    win._toggle_highlighted()
+    get(win)
+    assert len(win.model.saved) == count and not win.model.ticked
+    win.view.clearSelection()
+    wait(lambda: not win.untick_saved_btn.isVisible())
+
+
+def test_untick_saved_shows_only_with_saved_ones_highlighted(win):
+    button = win.untick_saved_btn
+    win.view.selectAll()
+    app.processEvents()
+    assert not button.isVisible()                       # nothing is saved yet
+    save_first(win, 3)
+    others = [b.pos().x() for b in (win.tick_btn, win.tick_all_btn, win.untick_btn)]
+    click(win, spot(win, 4))
+    app.processEvents()
+    assert not button.isVisible()
+    click(win, spot(win, 2), Qt.ControlModifier)
+    wait(button.isVisible)
+    assert not button.isEnabled() and button.text() == "Untick saved"   # none is ticked
+    QTest.keyClick(win.view, Qt.Key_Space)
+    wait(button.isEnabled)
+    assert button.text() == "Untick 1 saved"
+    assert [b.pos().x() for b in (win.tick_btn, win.tick_all_btn, win.untick_btn)] == others
+    QTest.keyClick(win.view, Qt.Key_Escape)
+    wait(lambda: not button.isVisible())
+
+
+def test_untick_saved_leaves_the_new_ones(win):
+    save_first(win, 3)
+    saved, everything = set(win.model.saved), {m.key for m in shown(win)}
+    QTest.keyClick(win.view, Qt.Key_A, Qt.ControlModifier)
+    QTest.keyClick(win.view, Qt.Key_Space)
+    assert win.model.ticked == everything
+    wait(win.untick_saved_btn.isEnabled)
+    assert win.untick_saved_btn.text() == "Untick 3 saved"
+    QTest.mouseClick(win.untick_saved_btn, Qt.LeftButton)
+    assert win.model.ticked == everything - saved
+    assert win.model.saved == saved                     # they still count as saved
+    assert len(win.view.highlighted_keys()) == len(everything) and win.view.hasFocus()
+    app.processEvents()
+    assert win.untick_saved_btn.isVisible() and not win.untick_saved_btn.isEnabled()
+
+
+def test_untick_saved_only_touches_the_highlight(win):
+    save_first(win, 3)
+    win._tick_all()
+    click(win, spot(win, 1))
+    click(win, spot(win, 5), Qt.ControlModifier)
+    wait(win.untick_saved_btn.isEnabled)
+    kept = {m.key for m in shown(win)} - {shown(win)[1].key}
+    QTest.mouseClick(win.untick_saved_btn, Qt.LeftButton)
+    assert win.model.ticked == kept
+
+
+def test_untick_saved_follows_the_folder(win, tmp_path):
+    save_first(win, 2)
+    QTest.keyClick(win.view, Qt.Key_A, Qt.ControlModifier)
+    wait(win.untick_saved_btn.isVisible)
+    win.settings.setValue("folder", str(tmp_path / "elsewhere"))
+    win._recheck()                                      # nothing is saved in there
+    assert not win.untick_saved_btn.isVisible()
+
+
+def test_untick_saved_in_the_right_click_menu(win, monkeypatch):
+    menus = []
+
+    class Menu(gui.QMenu):
+        def exec(self, *a):
+            menus.append({a.text(): a for a in self.actions()})
+    monkeypatch.setattr(gui, "QMenu", Menu)
+    save_first(win, 2)
+    QTest.keyClick(win.view, Qt.Key_A, Qt.ControlModifier)
+    win._context_menu(spot(win, 0))
+    assert not any("saved" in text for text in menus[-1])       # none is ticked
+    QTest.keyClick(win.view, Qt.Key_Space)
+    win._context_menu(spot(win, 0))
+    menus[-1]["Untick 2 saved"].trigger()
+    assert win.model.ticked and not win.model.ticked & win.model.saved

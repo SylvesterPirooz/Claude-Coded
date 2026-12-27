@@ -109,6 +109,8 @@ them</td></tr>
 <tr><td><b>Shift + click a checkbox</b></td><td>Tick everything since the last checkbox</td></tr>
 <tr><td><b>Double-click</b></td><td>Tick or untick one picture</td></tr>
 <tr><td><b>Ctrl + Shift + A</b></td><td>Untick everything</td></tr>
+<tr><td><b>Untick saved</b></td><td>Untick only the highlighted ones you already have. The button
+shows when the highlight has any</td></tr>
 </table>
 <h3>Folders in the Following list</h3>
 <table cellpadding=3>
@@ -1932,6 +1934,9 @@ class Window(QMainWindow):
         self.search = QLineEdit(placeholderText="Search captions and dates (Ctrl+F)",
                                 clearButtonEnabled=True)
         self.search.textChanged.connect(self._filter_changed)
+        self.untick_saved_btn = QPushButton("Untick saved", clicked=self._untick_saved,
+                                            visible=False)
+        self.untick_saved_btn.setToolTip("Untick the highlighted ones that are already saved")
         self.tick_btn = QPushButton("Tick highlighted", clicked=self._toggle_highlighted)
         self.tick_btn.setToolTip("Tick or untick everything highlighted (Space)")
         self.tick_all_btn = QPushButton("Tick all", clicked=self._tick_all)
@@ -1943,7 +1948,9 @@ class Window(QMainWindow):
         for w in (self.order, self.kind):
             tools.addWidget(w)
         tools.addWidget(self.search, 1)
-        for w in (self.tick_btn, self.tick_all_btn, self.untick_btn, help_btn):
+        # The one that comes and goes is next to the search box, so the others stay put.
+        for w in (self.untick_saved_btn, self.tick_btn, self.tick_all_btn, self.untick_btn,
+                  help_btn):
             tools.addWidget(w)
 
         self.view = MediaView(self.model, self.proxy)
@@ -2061,6 +2068,11 @@ class Window(QMainWindow):
         self.account_btn.setText("Checking login…" if self.checking else
                                  f"@{self.client.username} ▾" if self.client else "Not logged in ▾")
         self.tick_btn.setEnabled(picked > 0)
+        saved = self._highlighted_saved()
+        extra = len(saved & self.model.ticked)
+        self.untick_saved_btn.setText(f"Untick {extra:,} saved" if extra else "Untick saved")
+        self.untick_saved_btn.setEnabled(extra > 0)
+        self.untick_saved_btn.setVisible(bool(saved))
         self.tick_all_btn.setEnabled(shown > 0)
         self.untick_btn.setEnabled(ticked > 0)
         self.settings_btn.setEnabled(not downloading)
@@ -2660,6 +2672,13 @@ class Window(QMainWindow):
     def _tick_all(self):
         self.model.set_ticked(self.view.shown_keys(), True)
 
+    def _highlighted_saved(self):
+        return self.model.saved.intersection(self.view.highlighted_keys()) \
+            if self.model.saved else set()
+
+    def _untick_saved(self):
+        self.model.set_ticked(self._highlighted_saved(), False)
+
     def _untick_all(self):
         self.model.set_ticked(set(self.model.ticked), False)
 
@@ -2689,6 +2708,9 @@ class Window(QMainWindow):
         n = f" {len(keys):,} highlighted" if len(keys) > 1 else ""
         menu.addAction(f"Tick{n}", lambda: self.model.set_ticked(keys, True))
         menu.addAction(f"Untick{n}", lambda: self.model.set_ticked(keys, False))
+        extra = len(self._highlighted_saved() & self.model.ticked)
+        if extra and len(keys) > 1:
+            menu.addAction(f"Untick {extra:,} saved", self._untick_saved)
         if media.count > 1:
             menu.addAction(f"Highlight the whole post ({media.count})", lambda: self.view.highlight(
                 m.key for m in self.model.rows if m.shortcode == media.shortcode))
