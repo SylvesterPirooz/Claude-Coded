@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -1854,3 +1855,300 @@ def test_ticks_made_during_an_update_are_asked_about(win, monkeypatch):
     wait(lambda: not win.updating)
     QTest.qWait(20)
     assert asked == [1] and win.isVisible() and win.model.ticked and not win.restart
+
+
+# ---------- folders for the accounts you follow ----------
+
+def tree(win, parent=None):
+    """The list as nested names: {folder: {...}} and usernames, top to bottom."""
+    p = win.panel.proxy
+    parent = parent if parent is not None else gui.QModelIndex()
+    out = []
+    for r in range(p.rowCount(parent)):
+        i = p.index(r, 0, parent)
+        a = i.data(gui.MediaRole)
+        out.append(a.username if a is not None else {i.data(): tree(win, i)})
+    return out
+
+
+def row_of(win, name):
+    return next(i for i in win.panel._rows() if i.data() in (name, f"@{name}"))
+
+
+def folders_file(win, name="me"):
+    return win._folders_path(name)
+
+
+def answers(monkeypatch, *names):
+    names = list(names)
+    monkeypatch.setattr(gui.QInputDialog, "getText",
+                        lambda *a: (names.pop(0), True) if names else ("", False))
+
+
+def pick(win, *names):
+    lst = win.panel.list
+    lst.clearSelection()
+    for n in names:
+        lst.selectionModel().select(row_of(win, n), gui.QItemSelectionModel.Select)
+
+
+def drag_rows(win, onto, *names):
+    """Drop those rows on another one (or on the empty space below, for None)."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QDragMoveEvent, QDropEvent
+    pick(win, *names)
+    lst, model = win.panel.list, win.panel.proxy
+    data = model.mimeData(lst.selectedIndexes())
+    pos = lst.visualRect(row_of(win, onto)).center() if onto else \
+        QPoint(20, lst.viewport().height() - 3)
+    lst.setState(lst.State.DraggingState)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        move = QDragMoveEvent(pos, Qt.MoveAction, data, Qt.LeftButton, Qt.NoModifier)
+    lst.dragMoveEvent(move)
+    drop = QDropEvent(QPointF(pos), Qt.MoveAction, data, Qt.LeftButton, Qt.NoModifier)
+    if move.isAccepted():
+        lst.dropEvent(drop)
+    lst.setState(lst.State.NoState)
+    QTest.qWait(20)
+    return move.isAccepted()
+
+
+@pytest.fixture
+def sorted_(followed):
+    """Pets: dogs, with Wild inside it: birds. cats_daily isn't in a folder."""
+    win = followed
+    adopt(win)
+    pets = win.panel.folders.add("Pets")
+    wild = win.panel.folders.add("Wild", pets)
+    win.panel.move_to(["dogs"], [], pets)
+    win.panel.move_to(["birds"], [], wild)
+    return win
+
+
+SORTED = [{"Pets": [{"Wild": ["birds"]}, "dogs"]}, "cats_daily"]
+
+
+def sync(win, people):
+    win.client.follows = list(people)
+    win._sync_clicked()
+    wait(lambda: win.follow_stop is None)
+
+
+def test_new_folder_and_moving_by_menu(followed, monkeypatch):
+    win = followed
+    assert not win.panel.folder_btn.isEnabled()             # no list to sort yet
+    adopt(win)
+    answers(monkeypatch, "  Pets ", "pets", "Wild & free")
+    QTest.mouseClick(win.panel.folder_btn, Qt.LeftButton)
+    assert tree(win) == [{"Pets": []}, "birds", "cats_daily", "dogs"]
+    pick(win, "dogs", "birds")
+    to = next(a.menu() for a in win.panel.menu().actions() if a.text() == "Move to")
+    next(a for a in to.actions() if a.text() == "Pets").trigger()
+    assert tree(win) == [{"Pets": ["birds", "dogs"]}, "cats_daily"]
+    win.panel.new_folder()                                  # the name is taken: numbered
+    assert tree(win)[1] == {"pets (2)": []}
+    pick(win, "birds")
+    to = next(a.menu() for a in win.panel.menu().actions() if a.text() == "Move to")
+    to.actions()[0].trigger()                               # into a new folder
+    assert {"Wild & free": ["birds"]} in tree(win)
+    pick(win, "birds")
+    to = next(a.menu() for a in win.panel.menu().actions() if a.text() == "Move to")
+    assert "Wild && free" in [a.text() for a in to.actions()]
+    win.panel.new_folder()                                  # cancelled
+    assert len(win.panel.folders.folders) == 3
+    assert stat.S_IMODE(os.stat(folders_file(win)).st_mode) == 0o600
+
+
+def test_folders_survive_syncs(sorted_):
+    win = sorted_
+    assert tree(win) == SORTED
+    sync(win, [*PEOPLE, core.Followed("ants")])             # someone new: not in a folder
+    assert tree(win) == [SORTED[0], "ants", "cats_daily"]
+    sync(win, PEOPLE[2:])                                   # an incomplete reply, or unfollowed
+    assert tree(win) == [{"Pets": [{"Wild": []}]}, "cats_daily"]
+    sync(win, PEOPLE)                                       # back where they were
+    assert tree(win) == SORTED
+
+
+def test_folders_survive_a_restart(sorted_, web):
+    win = sorted_
+    win.panel.list.collapse(row_of(win, "Wild"))
+    again = gui.Window(QSettings(win.settings.fileName(), QSettings.IniFormat))
+    try:
+        again.show()
+        c = FakeClient()
+        c.follows = list(PEOPLE)
+        again._adopt(c)
+        wait(lambda: again.follow_stop is None)
+        assert tree(again) == SORTED
+        assert again.panel.list.isExpanded(row_of(again, "Pets"))
+        assert not again.panel.list.isExpanded(row_of(again, "Wild"))
+        sync(again, PEOPLE)
+        assert not again.panel.list.isExpanded(row_of(again, "Wild"))
+    finally:
+        again.close()
+
+
+def test_renamed_accounts_stay_in_their_folder(sorted_):
+    win = sorted_
+    ids = [core.Followed("dogs", id="1"), core.Followed("birds", id="2"),
+           core.Followed("cats_daily", id="3")]
+    sync(win, ids)
+    sync(win, [core.Followed("hounds", id="1"), ids[1], ids[2]])
+    assert tree(win) == [{"Pets": [{"Wild": ["birds"]}, "hounds"]}, "cats_daily"]
+    assert "hounds" in open(folders_file(win)).read()
+    # two trade names, and each still stays where it was
+    sync(win, [core.Followed("birds", id="1"), core.Followed("hounds", id="2"), ids[2]])
+    assert tree(win) == [{"Pets": [{"Wild": ["hounds"]}, "birds"]}, "cats_daily"]
+    # a name someone else gave up
+    sync(win, [core.Followed("birds", id="1"), core.Followed("hounds", id="2")])
+    sync(win, [core.Followed("birds", id="1"), core.Followed("robins", id="2")])
+    sync(win, [core.Followed("hounds", id="1"), core.Followed("robins", id="2")])
+    assert tree(win) == [{"Pets": [{"Wild": ["robins"]}, "hounds"]}]
+
+
+def test_the_saved_list_keeps_account_numbers(tmp_path):
+    path = str(tmp_path / "f.json")
+    core.save_following(path, [core.Followed("dogs", id="42")], 5.0)
+    assert core.load_following(path)[1][0].id == "42"
+
+
+def test_dragging(sorted_):
+    win = sorted_
+    assert drag_rows(win, "Wild", "cats_daily", "dogs")          # onto a folder
+    assert tree(win) == [{"Pets": [{"Wild": ["birds", "cats_daily", "dogs"]}]}]
+    assert drag_rows(win, None, "dogs")                          # onto the empty space: out of folders
+    assert tree(win) == [{"Pets": [{"Wild": ["birds", "cats_daily"]}]}, "dogs"]
+    assert drag_rows(win, "birds", "dogs")                       # onto an account: into its folder
+    assert tree(win) == [{"Pets": [{"Wild": ["birds", "cats_daily", "dogs"]}]}]
+    assert not drag_rows(win, "Wild", "Pets")                    # not into itself
+    assert drag_rows(win, None, "Wild", "birds")                 # birds goes along in its folder
+    assert tree(win) == [{"Pets": []}, {"Wild": ["birds", "cats_daily", "dogs"]}]
+    saved, problem = core.load_folders(folders_file(win))
+    assert not problem and [f.name for f in saved.folders] == ["Pets", "Wild"]
+
+
+def test_the_mouse_starts_a_drag(sorted_, monkeypatch):
+    win = sorted_
+    lst, dragged, opened = win.panel.list, [], []
+    monkeypatch.setattr(gui.FollowTree, "startDrag", lambda self, actions: dragged.append(
+        gui.moving(self.selectedIndexes())), raising=False)
+    monkeypatch.setattr(win, "load", lambda: opened.append(win.target.text()))
+    start = lst.visualRect(row_of(win, "cats_daily")).center()
+    QTest.mousePress(lst.viewport(), Qt.LeftButton, Qt.NoModifier, start)
+    for dy in (10, 30, 50):
+        QTest.mouseMove(lst.viewport(), start - QPoint(0, dy))
+    QTest.mouseRelease(lst.viewport(), Qt.LeftButton, Qt.NoModifier, start - QPoint(0, 50))
+    assert dragged[0] == (["cats_daily"], []) and not opened
+
+
+def test_removing_a_folder_keeps_whats_in_it(sorted_, monkeypatch):
+    win = sorted_
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: asked.append(a) or QMessageBox.No)
+    pick(win, "Wild")
+    QTest.keyClick(win.panel.list, Qt.Key_Delete)
+    assert asked and tree(win) == SORTED
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.Yes)
+    QTest.keyClick(win.panel.list, Qt.Key_Delete)
+    assert tree(win) == [{"Pets": ["birds", "dogs"]}, "cats_daily"]
+    pick(win, "Pets")
+    answers(monkeypatch, "Animals")
+    QTest.keyClick(win.panel.list, Qt.Key_F2)
+    assert tree(win) == [{"Animals": ["birds", "dogs"]}, "cats_daily"]
+    pick(win, "dogs")
+    QTest.keyClick(win.panel.list, Qt.Key_Delete)           # does nothing to an account
+    assert len(win.panel.usernames()) == 3 and tree(win)[0] == {"Animals": ["birds", "dogs"]}
+
+
+def test_filter_looks_inside_closed_folders(sorted_):
+    win = sorted_
+    lst = win.panel.list
+    lst.collapse(row_of(win, "Pets"))
+    QTest.keyClicks(win.panel.filter, "bird")
+    assert tree(win) == [{"Pets": [{"Wild": ["birds"]}]}]
+    assert lst.isExpanded(row_of(win, "Pets")) and lst.currentIndex().data() == "@birds"
+    win.panel.filter.setText("pets")                        # a folder's name shows what's in it
+    assert tree(win) == SORTED[:1]
+    win.panel.filter.setText("bird")
+    QTest.keyClick(win.panel.filter, Qt.Key_Return)
+    wait(lambda: win.listing is not None and win.load_stop is None)
+    assert win.listing.name == "birds"
+    win.panel.filter.clear()
+    assert tree(win) == SORTED and not lst.isExpanded(row_of(win, "Pets"))   # as it was left
+
+
+def test_clicks_in_the_tree(sorted_, monkeypatch):
+    win = sorted_
+    lst, opened = win.panel.list, []
+    monkeypatch.setattr(win, "load", lambda: opened.append(win.target.text()))
+
+    def click_row(name, mods=Qt.NoModifier):
+        QTest.mouseClick(lst.viewport(), Qt.LeftButton, mods, lst.visualRect(row_of(win, name))
+                         .center())
+    click_row("Pets")
+    assert not lst.isExpanded(row_of(win, "Pets")) and not opened
+    click_row("Pets")
+    assert lst.isExpanded(row_of(win, "Pets"))
+    click_row("dogs")
+    assert opened == ["dogs"]
+    click_row("cats_daily", Qt.ControlModifier)             # highlights, doesn't open
+    assert opened == ["dogs"] and len(lst.selectedIndexes()) == 2
+
+
+def test_sync_doesnt_open_folders_or_lose_the_highlight(sorted_):
+    win = sorted_
+    lst = win.panel.list
+    lst.setCurrentIndex(row_of(win, "birds"))
+    pick(win, "birds", "cats_daily")
+    sync(win, PEOPLE)
+    assert sorted(i.data() for i in lst.selectedIndexes()) == ["@birds", "@cats_daily"]
+    assert lst.currentIndex().data() == "@birds"
+    lst.collapse(row_of(win, "Pets"))
+    sync(win, PEOPLE)
+    assert not lst.isExpanded(row_of(win, "Pets"))
+
+
+def test_each_login_has_its_own_folders(sorted_):
+    win = sorted_
+    other = FakeClient("other")
+    other.follows = list(PEOPLE)
+    win._adopt(other)
+    wait(lambda: win.follow_stop is None)
+    assert tree(win) == ["birds", "cats_daily", "dogs"]
+    adopt(win)
+    assert tree(win) == SORTED
+
+
+def test_log_out_keeps_the_folders(sorted_, monkeypatch):
+    win = sorted_
+    monkeypatch.setattr(core, "forget_login", lambda name: None)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.Yes)
+    win._log_out()
+    assert tree(win) == [] and not win.panel.folder_btn.isEnabled()
+    adopt(win)
+    assert tree(win) == SORTED
+
+
+def test_damaged_folders_file_is_set_aside(followed):
+    win = followed
+    for bad in ('{"half', '[]', '{"open": true, "folders": [{"name": 3}]}', '{"folders": 5}'):
+        with open(folders_file(win), "w") as f:
+            f.write(bad)
+        folders, problem = core.load_folders(folders_file(win))
+        assert folders.folders == [] and "Couldn't read your folders" in problem
+        assert not os.path.exists(folders_file(win))
+        assert open(folders_file(win) + ".damaged").read() == bad
+    assert core.load_folders(folders_file(win))[1] == ""    # a missing one is normal
+    adopt(win)
+    assert len(panel_rows(win)) == 3
+
+
+def test_folder_deeds_after_a_switch_are_dropped(sorted_):
+    """A drop or a question that finishes after another login's list came up."""
+    win = sorted_
+    old = win.panel.folders.folders[0]
+    win.panel.set_accounts(PEOPLE, core.Folder())
+    win.panel.move_to(["dogs"], [], old)
+    assert tree(win) == ["birds", "cats_daily", "dogs"]
