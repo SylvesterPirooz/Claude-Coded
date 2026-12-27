@@ -6,3 +6,4 @@ Exports/
 .wgtts-cache/
 .wgtts-dev/
 Open-Pack-Screenshots/
+.farm*.lock

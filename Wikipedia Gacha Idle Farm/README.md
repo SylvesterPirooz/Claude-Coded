@@ -42,11 +42,32 @@ A deck only gives totals, a face-down deck only how many of its cards are skinne
 
 ## Hosts: the idle farm
 
-Opens a pack on wikigacha.com every 30 seconds and saves a picture of each pull as AVIF in `Open-Pack-Screenshots/`.
+Opens packs on wikigacha.com as fast as the site hands them out and saves a picture of every card, which you can look through and star in a window.
+
+## Start it with a click
+
+Open **Wikipedia Gacha Farm** from your desktop or applications menu. It starts farming right away; closing the window finishes the current pack, exports your collection and quits. To add the launcher (once, and again if you move this folder):
+
+```bash
+cd "/home/slyberhaxorkoota/Claude Coded Projects/Wikipedia Gacha Idle Farm" && .venv/bin/python gacha_gui.py --install
+```
+
+On Windows, make a shortcut to `.venv\Scripts\pythonw.exe gacha_gui.py` instead (not tested there).
+
+- **Star** a card to keep it: its picture moves from `Open-Pack-Screenshots/Temp/` to `Open-Pack-Screenshots/Favorites/`. Click a card to see it full size (Left/Right to browse, S to star, Esc to close).
+- **Delete non-favorites** deletes every picture in `Temp/` after asking. Favorites and the cards in your collection aren't affected.
+- **Storage:** about 17 KB a card, or roughly 120 MB for a full day of farming. When `Temp/` passes 500 MB, the oldest C and UC pictures are removed automatically; R and above only go when you delete them. Change this with `--temp-limit`.
+- To only look at your cards without farming, run `gacha_gui.py --no-start`.
+
+## How fast it goes
+
+The site refills one pack every 60 seconds and stores up to 10, so 60 packs an hour is the most there is. The farm opens stored packs 30 seconds apart, then waits for the site's own countdown. Going faster gets no extra packs.
+
+If the site refuses a request (HTTP 403, 429 or 503), the farm waits 2 minutes, then 4, 8 and so on, or as long as the site asks. After 5 refusals in a row it stops.
 
 How it works: Wikipedia Gacha keeps your account in the browser, not on a server, and your .wgbak file is locked with your passphrase. So the script uses the site's own Collection → LOCAL BACKUP buttons inside its own browser, typing your passphrase into the site's prompts when asked.
 
-## Run it
+## Run it in a terminal
 
 ```bash
 cd "/home/slyberhaxorkoota/Claude Coded Projects/Wikipedia Gacha Idle Farm" && .venv/bin/python gacha_farm.py
@@ -55,7 +76,7 @@ cd "/home/slyberhaxorkoota/Claude Coded Projects/Wikipedia Gacha Idle Farm" && .
 That one command does everything:
 
 1. **Logs in** with the newest `.wgbak` in `Exports/` (or skips this if the farm's browser already has that backup).
-2. **Farms** a pack every 30 seconds.
+2. **Farms** packs at the pace described above.
 3. **Exports** a new `.wgbak` to `Exports/` when it stops, whether that's Ctrl+C, `kill`, closing the terminal, or `--count` being reached. The newest 10 exports are kept. (On Windows only Ctrl+C, Ctrl+Break and `--count` export: closing the window or ending the task stops it too fast. Nothing is lost; the cards stay in the farm's browser and are exported on the next clean stop.)
 
 The first time, it asks for your passphrase and saves it to `.encryption/passphrase` (plain text, readable only by you on Linux; on Windows, as private as the folder the project is in, so keep the project inside your user folder). After that it never asks. To change it, edit or delete that file. `WIKIGACHA_PASSPHRASE` overrides the file if set.
@@ -66,7 +87,8 @@ Useful options:
 |---|---|
 | `--headed` | Show the browser window |
 | `--count 5` | Stop after 5 packs |
-| `--interval 60` | Seconds between packs (default 30) |
+| `--interval 60` | Seconds between stored packs (default 30) |
+| `--temp-limit 200` | Size limit for `Temp/` in MB (default 500, 0 = none) |
 | `--login FILE` | Log in with a specific backup instead of the newest |
 | `--no-login` / `--no-export` | Skip the automatic login / export |
 | `--keep-exports 0` | Keep every export (default keeps the newest 10) |
@@ -91,7 +113,7 @@ To bring cards you pulled on the real site into the farm, export them there and 
 
 - **Importing never deletes anything.** It adds cards you're missing and keeps the higher copy count for cards you already have, so syncing back and forth is safe.
 - **Pack counts and missions aren't in the backup.** The farm's browser has its own daily pack limit, separate from your real browser's.
-- **Only run one farm at a time.** They share one browser profile.
+- **Only one farm runs at a time.** They share one browser profile, so a second one refuses to start.
 - **Old exports are removed automatically.** Only files named `wikigacha_backup_*.wgbak` count toward the 10 kept, and the original in `~/Downloads` is never touched.
 - `Exports/`, `.encryption/` and `.browser-profile/` are kept out of git.
 

@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """Wikipedia Gacha idle farm.
 
-Every INTERVAL seconds: open a pack on wikigacha.com, skip to the results,
-save a screenshot of the pulled cards as AVIF in Open-Pack-Screenshots/,
-then click "BACK TO PACKS" and repeat.
+Open a pack on wikigacha.com, skip to the results, save a picture of each card as
+AVIF in Open-Pack-Screenshots/Temp/, click "BACK TO PACKS" and repeat.
+gacha_gui.py is the window around this script: it shows the cards and lets you star them.
+
+Pacing: the site refills one pack every 60 seconds and stores up to 10, so 60 packs an
+hour is the most there is. Stored packs are opened INTERVAL seconds apart (default 30);
+after that the farm waits for the site's own "Next pack in" countdown. If the site answers
+"too many requests" (or refuses us), the farm backs off for longer each time, and stops
+after 5 refusals in a row.
 
 The browser profile is kept in .browser-profile/ so your collection and
 daily pack count persist between runs (the site stores them in the browser).
@@ -49,28 +55,37 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from PIL import Image
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
+import card_store
+from card_store import RARITY_ORDER
 from wgtts import platform_paths
 
 URL = "https://wikigacha.com/?lang=EN"
 HERE = Path(__file__).resolve().parent
-OUT_DIR = HERE / "Open-Pack-Screenshots"
 PROFILE_DIR = HERE / ".browser-profile"
 EXPORT_DIR = HERE / "Exports"
 PASSPHRASE_FILE = HERE / ".encryption" / "passphrase"
 SYNC_MARKER = PROFILE_DIR / "wgfarm-last-synced.txt"
-RARITY_ORDER = ["C", "UC", "R", "SR", "SSR", "UR", "LR"]
+FARM_LOCK = HERE / ".farm"  # .farm.lock: one farm at a time, they share a browser profile
+STOP = threading.Event()    # set by Ctrl+C / kill while farming
+BLOCK_STATUSES = (403, 429, 503)
+MAX_BLOCKS = 5
 
 
 def log(msg: str) -> None:
-    print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+    try:
+        print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+    except OSError:
+        pass  # the terminal or GUI reading this is gone; still finish the export
 
 
 def dismiss_popups(page) -> None:
@@ -105,29 +120,100 @@ def packs_left(page) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def best_rarity(page) -> str:
-    """Highest rarity among pulled cards, read from the card buttons' labels."""
-    labels = page.get_by_role("button", name=re.compile(r"Select a card to explore")).all()
-    found = []
-    for lbl in labels:
-        m = re.search(r"·\s*([A-Z]+)\s*$", lbl.get_attribute("aria-label") or lbl.inner_text())
-        if m and m.group(1) in RARITY_ORDER:
-            found.append(m.group(1))
-    return max(found, key=RARITY_ORDER.index) if found else "unknown"
+def refill_seconds(page) -> int | None:
+    """Seconds on the site's "Next pack in: m:ss" countdown (None when packs are full)."""
+    m = re.search(r"Next pack in:\s*(\d+):(\d\d)", page.inner_text("body"))
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
 
 
-def save_avif(png_bytes: bytes, path: Path, quality: int) -> None:
-    Image.open(io.BytesIO(png_bytes)).convert("RGB").save(path, "AVIF", quality=quality)
+def next_wait(left: int | None, refill: int | None, interval: float) -> float:
+    """Seconds between the last pack and the next: INTERVAL while packs are stored,
+    else until the site hands out a new one."""
+    if left == 0:
+        return max(5, (refill if refill is not None else 60) + 2)
+    return interval
 
 
-def open_one_pack(page, quality: int) -> Path | None:
+class SiteWatch:
+    """Notices when the site refuses us, so the farm slows down instead of hammering it."""
+
+    def __init__(self, page):
+        self.refused: tuple[int, float] | None = None  # (status, Retry-After seconds)
+        self.streak = 0
+        page.on("response", self._on_response)
+
+    def _on_response(self, response) -> None:
+        if response.status not in BLOCK_STATUSES:
+            return
+        url = urlparse(response.url)
+        if url.netloc != urlparse(URL).netloc:
+            return
+        if not (url.path.startswith("/api/") or response.request.resource_type == "document"):
+            return
+        after = response.headers.get("retry-after", "")
+        self.refused = (response.status, float(after) if after.isdigit() else 0)
+
+    def cooldown(self) -> float:
+        """Take the current refusal; seconds to stay away (2 min, doubling, up to 1 h)."""
+        status, after = self.refused
+        self.refused = None
+        self.streak += 1
+        wait = max(after, min(3600, 120 * 2 ** (self.streak - 1)))
+        log(f"The site refused a request (HTTP {status}). Backing off for {wait / 60:.0f} min.")
+        return wait
+
+
+# The five cards on the results screen: rarity from the label, position on the page, title.
+_FIND_CARDS = """() => [...document.querySelectorAll('button[aria-label*="Select a card"]')].map(b => {
+    const r = b.getBoundingClientRect(), t = b.parentElement.querySelector('.truncate');
+    return {label: b.getAttribute('aria-label'), title: t ? t.textContent.trim() : '',
+            x: r.x + scrollX, y: r.y + scrollY, w: r.width, h: r.height};
+})"""
+# Toasts ("trophy unlocked") and the bottom bar float over the page and can cover a card.
+_HIDE_FLOATING = """() => { for (const e of document.querySelectorAll('body *')) {
+    if (getComputedStyle(e).position === 'fixed' && !e.querySelector('button[aria-label*="Select a card"]')
+        && e.style.visibility !== 'hidden') { e.dataset.wgfarmHid = '1'; e.style.visibility = 'hidden'; } } }"""
+_SHOW_FLOATING = """() => { for (const e of document.querySelectorAll('[data-wgfarm-hid]')) {
+    e.style.visibility = ''; delete e.dataset.wgfarmHid; } }"""
+
+
+def save_cards(page, quality: int) -> list[str]:
+    """Save each card on the results screen as its own picture; returns their rarities."""
+    found = page.evaluate(_FIND_CARDS)
+    if not found:
+        raise RuntimeError("no cards found on the results screen (did the site change?)")
+    page.evaluate(_HIDE_FLOATING)
+    try:
+        shot = Image.open(io.BytesIO(page.screenshot(full_page=True))).convert("RGB")
+    finally:
+        page.evaluate(_SHOW_FLOATING)
+    scale = page.evaluate("devicePixelRatio")
+    now, rarities, margin = datetime.now(), [], 4
+    for i, c in enumerate(found, 1):
+        m = re.search(r"·\s*([A-Z]+)\s*$", c["label"])
+        rarity = m.group(1) if m else "unknown"
+        box = (max(0, c["x"] - margin), max(0, c["y"] - margin),
+               c["x"] + c["w"] + margin, c["y"] + c["h"] + margin)
+        card_store.save(shot.crop(tuple(round(v * scale) for v in box)),
+                        card_store.file_name(now, i, rarity, c["title"]), quality)
+        rarities.append(rarity)
+    return rarities
+
+
+def wait_for_images(page) -> None:
+    # The site never goes "network idle" because of ads/analytics, so check images directly.
+    try:
+        page.wait_for_function("[...document.images].every(i => i.complete)", timeout=10000)
+    except PWTimeout:
+        pass  # take the shot anyway rather than waste the pack
+
+
+def open_one_pack(page, quality: int) -> bool:
+    """Open a pack and save its cards. False if there was no pack to open."""
     dismiss_popups(page)
     page.wait_for_selector("#gacha-pack-container", timeout=20000)
-
-    left = packs_left(page)
-    if left == 0:
-        log("No packs left — waiting for them to refill.")
-        return None
+    if packs_left(page) == 0:
+        return False
 
     try:
         page.click("#gacha-pack-container", timeout=5000)
@@ -145,24 +231,15 @@ def open_one_pack(page, quality: int) -> Path | None:
 
     back = page.get_by_role("button", name="BACK TO PACKS")
     back.wait_for(state="visible", timeout=30000)
-    # Wait for card art to finish loading (the site never goes "network idle"
-    # because of ads/analytics, so check the images directly).
-    try:
-        page.wait_for_function(
-            "[...document.images].every(i => i.complete)", timeout=10000
-        )
-    except PWTimeout:
-        pass  # take the shot anyway rather than waste the pack
-    page.wait_for_timeout(1500)  # let the reveal effects settle
+    wait_for_images(page)
+    page.wait_for_timeout(2000)  # reveal effects settle, and missing art is looked up late
+    wait_for_images(page)
 
-    rarity = best_rarity(page)
-    path = OUT_DIR / f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{rarity}.avif"
-    save_avif(page.screenshot(full_page=True), path, quality)
-
+    rarities = save_cards(page, quality)
     back.click()
     page.wait_for_selector("#gacha-pack-container", timeout=20000)
-    log(f"Saved {path.name} (packs left before this one: {left})")
-    return path
+    log(f"Pulled {', '.join(rarities)} ({packs_left(page)} packs left)")
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -223,13 +300,17 @@ def get_passphrase() -> str:
         sys.exit("Passphrases didn't match.")
     if len(pw) < 8:
         sys.exit("The site requires a passphrase of at least 8 characters.")
+    save_passphrase(pw)
+    log(f"Saved passphrase to {PASSPHRASE_FILE.relative_to(HERE)}")
+    return pw
+
+
+def save_passphrase(pw: str) -> None:
     platform_paths.private_mkdir(PASSPHRASE_FILE.parent)       # 0700 on Linux; Windows: user-profile ACLs
     PASSPHRASE_FILE.touch(exist_ok=True)
     platform_paths.chmod_private(PASSPHRASE_FILE)               # owner-only before the secret is written
     PASSPHRASE_FILE.write_text(pw + "\n", encoding="utf-8")
     platform_paths.chmod_private(PASSPHRASE_FILE)
-    log(f"Saved passphrase to {PASSPHRASE_FILE.relative_to(HERE)}")
-    return pw
 
 
 def newest_backup(folder: Path) -> Path | None:
@@ -321,6 +402,7 @@ def launch(p, headed: bool):
         str(PROFILE_DIR),
         headless=not headed,
         viewport={"width": 1280, "height": 900},
+        device_scale_factor=2,  # sharp card pictures
         accept_downloads=True,
         # Let Python decide when to close the browser, so Ctrl+C can still
         # export before shutting down.
@@ -333,30 +415,74 @@ def launch(p, headed: bool):
     return ctx, page
 
 
+def _request_stop(signum, frame):
+    STOP.set()
+
+
+def stop_when_stdin_closes() -> None:
+    """The GUI holds our stdin open and closes it to stop us. The pipe also closes if the GUI
+    crashes, so the farm never keeps running with nobody watching. Works the same on Windows."""
+    def wait():
+        while os.read(0, 1024):
+            pass
+        STOP.set()
+    threading.Thread(target=wait, daemon=True).start()
+
+
+def rest(seconds: float) -> bool:
+    """Wait, but wake up quickly to stop. True when the farm should stop."""
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        if STOP.is_set() or left <= 0:
+            return STOP.is_set()
+        time.sleep(min(0.5, left))
+
+
 def farm(page, args) -> int:
-    OUT_DIR.mkdir(exist_ok=True)
-    opened = 0
+    opened = failures = 0
+    watch = SiteWatch(page)
+    # A stop request lets the current pack finish, so the export starts from a normal page.
+    signal.signal(signal.SIGINT, _request_stop)
+    platform_paths.install_term_handler(_request_stop)
     log("Farming. Press Ctrl+C to stop (your collection is exported on the way out).")
-    try:
-        while True:
-            start = time.monotonic()
-            try:
+    while not STOP.is_set():
+        start = time.monotonic()
+        ok = False
+        try:
+            if failures or watch.streak:
+                load_site(page)
+            if not watch.refused:
                 if open_one_pack(page, args.quality):
                     opened += 1
-            except KeyboardInterrupt:
-                raise
-            except Exception as e:  # keep farming through hiccups
-                log(f"Cycle failed ({type(e).__name__}: {e}); reloading page.")
-                try:
-                    load_site(page)
-                except Exception:
-                    pass
+                    pruned = card_store.prune(args.temp_limit)
+                    if pruned:
+                        log(f"Temp is at its {args.temp_limit:g} MB limit: removed the {pruned} oldest C/UC cards.")
+                ok = True
+        except Exception as e:  # keep farming through hiccups
+            log(f"Cycle failed ({type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''})")
 
-            if args.count and opened >= args.count:
+        if args.count and opened >= args.count:
+            break
+        if watch.refused:
+            if watch.streak + 1 >= MAX_BLOCKS:
+                log(f"The site refused {MAX_BLOCKS} times in a row, so farming stops here. Try again tomorrow.")
                 break
-            time.sleep(max(0, args.interval - (time.monotonic() - start)))
-    except KeyboardInterrupt:
-        print()
+            wait = watch.cooldown()
+        elif not ok:
+            failures += 1
+            wait = min(600, args.interval * 2 ** (failures - 1))
+            log(f"Trying again in {wait:.0f}s.")
+        else:
+            failures = watch.streak = 0
+            left, refill = packs_left(page), refill_seconds(page)
+            wait = next_wait(left, refill, args.interval)
+            if left == 0:
+                log(f"No packs stored. Next one in {wait:.0f}s.")
+            else:
+                wait -= time.monotonic() - start
+        if rest(wait):
+            break
     log(f"Stopped. Opened {opened} pack(s) this run.")
     return opened
 
@@ -373,9 +499,12 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd")
 
     run = sub.add_parser("run", parents=[common], help="farm packs (the default)")
-    run.add_argument("--interval", type=float, default=30, help="seconds between packs (default 30)")
+    run.add_argument("--interval", type=float, default=30, help="seconds between stored packs (default 30)")
     run.add_argument("--count", type=int, default=0, help="stop after N packs (default: run forever)")
     run.add_argument("--quality", type=int, default=60, help="AVIF quality 0-100 (default 60)")
+    run.add_argument("--temp-limit", type=float, default=500, metavar="MB",
+                     help="over this size, remove the oldest C/UC cards from Temp/; 0 = no limit (default 500)")
+    run.add_argument("--stop-on-stdin-close", action="store_true", help=argparse.SUPPRESS)  # used by the GUI
     run.add_argument("--login", type=Path, metavar="BACKUP",
                      help="import this .wgbak instead of the newest one in Exports/")
     run.add_argument("--no-login", action="store_true", help="don't import a backup on start")
@@ -418,23 +547,41 @@ def main() -> None:
     # taskkill /F sends no signal at all, so there only Ctrl+C / Ctrl+Break export reliably.
     platform_paths.install_term_handler(_raise_interrupt)
 
+    if getattr(args, "stop_on_stdin_close", False):
+        stop_when_stdin_closes()
+    try:
+        with platform_paths.file_lock(FARM_LOCK, timeout=0):
+            session(args, backup, passphrase, wants_export)
+    except platform_paths.LockTimeout:
+        sys.exit("The farm is already running. Stop that one first.")
+
+
+def session(args, backup: Path | None, passphrase: str | None, wants_export: bool) -> None:
     with sync_playwright() as p:
         ctx, page = launch(p, args.headed)
+        # Exporting before the login has finished would make a backup without your cards the
+        # newest one, and the next start would log in with that.
+        ready = backup is None
         try:
             if backup:
                 import_backup(page, backup, passphrase)
+                ready = True
             if args.cmd == "run":
                 farm(page, args)
         except KeyboardInterrupt:
-            print()
             log("Interrupted.")
         finally:
             try:
-                if wants_export:
-                    # Ignore further Ctrl+C so the export can't be cut in half.
+                if wants_export and ready:
+                    # Ignore further stop requests so the export can't be cut in half.
                     signal.signal(signal.SIGINT, signal.SIG_IGN)
-                    log("Exporting collection — please wait...")
-                    export_backup(page, passphrase, args.export_dir, args.keep_exports)
+                    platform_paths.install_term_handler(signal.SIG_IGN)
+                    log("Exporting collection, please wait...")
+                    try:
+                        export_backup(page, passphrase, args.export_dir, args.keep_exports)
+                    except Exception:
+                        load_site(page)  # the page may have been left in an odd state
+                        export_backup(page, passphrase, args.export_dir, args.keep_exports)
             finally:
                 ctx.close()
 
