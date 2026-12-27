@@ -31,6 +31,7 @@ from gallery_dl.extractor import twitter
 IMAGE_EXTS = ("jpg", "jpeg", "webp", "png", "gif", "heic", "avif")
 VIDEO_EXTS = ("mp4", "mov", "webm", "m4v")
 DOWNLOAD_TRIES = 3
+CAPTION_MAX = 100           # letters of a caption used as a folder name
 PAGE = 50                   # posts or accounts asked for at a time
 UNREADABLE_PAGES = 3        # pages with nothing but hidden or deleted posts to read past
 LONGEST_WAIT = 16 * 60      # X's request limits reset every 15 minutes
@@ -105,9 +106,28 @@ class Media:
     @property
     def stem(self):
         """File name without extension. The post's number makes it unique."""
-        name = datetime.fromtimestamp(self.taken, timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_UTC")
-        name = f"{name}_{self.post}"
+        name = f"{self.date_name}_{self.post}"
         return f"{name}_{self.index}" if self.count > 1 else name
+
+    @property
+    def date_name(self):
+        return datetime.fromtimestamp(self.taken, timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_UTC")
+
+    @property
+    def folder_name(self):
+        """What a post with several pictures calls its folder: its caption, or the date without one.
+
+        Also works on drives and phones that don't take every character Linux does."""
+        text = self.caption.encode("utf-8", "ignore").decode()     # drops halves of characters
+        text = " ".join(re.sub(r"https?://\S+", " ", text).split())
+        text = "".join("-" if c in "/\\:" else "" if c in '*?"<>|' or ord(c) < 32 or ord(c) == 127
+                       else c for c in text)
+        text = " ".join(text.split())
+        if len(text) > CAPTION_MAX:
+            cut = text[:CAPTION_MAX + 1]
+            text = cut.rsplit(" ", 1)[0] if " " in cut[CAPTION_MAX // 2:] else cut[:-1]
+        text = text.encode()[:180].decode("utf-8", "ignore")       # disks count bytes, up to 255
+        return text.lstrip(" .").rstrip(" .-") or self.date_name
 
 
 def sized(url, name):
@@ -1018,8 +1038,13 @@ def load_folders(path):
 
 # ---------- saving files ----------
 
+# the file name of a picture from a post with several: the date, the post's number, its own
+SLIDE_RE = re.compile(r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_UTC_(\d+)_\d+")
+
+
 def saved_files(folder):
-    """What's in the folder already: {(name without extension, is_video): path}.
+    """What's in the folder already: {(name without extension, is_video): path}. Pictures from
+    posts with several also count in the folders inside it, whatever those are called.
 
     Extensions count in any case: .JPG, .jpeg, .MOV, ..."""
     found = {}
@@ -1027,8 +1052,14 @@ def saved_files(folder):
         names = sorted(os.listdir(folder))
     except OSError:
         return found
+    for sub in list(names):
+        try:
+            names += [os.path.join(sub, n) for n in sorted(os.listdir(os.path.join(folder, sub)))
+                      if SLIDE_RE.fullmatch(n.rpartition(".")[0])]
+        except OSError:
+            pass                                # a file, or a folder that can't be read
     for name in names:
-        stem = name.rpartition(".")[0]
+        stem = os.path.basename(name).rpartition(".")[0]
         kind = media_kind(name)
         path = os.path.join(folder, name)
         if stem and kind and os.path.isfile(path):
