@@ -35,6 +35,7 @@ IMAGE_EXTS = ("jpg", "jpeg", "webp", "png", "gif", "heic", "avif")
 VIDEO_EXTS = ("mp4", "mov", "webm", "m4v")
 FOLLOWING_PAGE = 12         # accounts asked for at a time, as many as Instagram's website does
 DOWNLOAD_TRIES = 3
+CHECK_PAUSE = 4, 9          # s between accounts when checking for new posts
 CAPTION_MAX = 100           # letters of a caption used as a folder name
 USERNAME_RE = re.compile(r"[A-Za-z0-9._]{1,30}")
 SESSION_PREFIX = "session-"
@@ -529,6 +530,19 @@ class Client:
                 return found
             max_id = str(next_id)
 
+    def post_count(self, account, stop):
+        """How many posts a followed account has, or None if Instagram doesn't say."""
+        with self._request(stop) as ctx:
+            if account.id.isdigit():        # one request, the same one that opens a profile
+                profile = instaloader.Profile(ctx, {"id": account.id,
+                                                    "username": account.username})
+            else:
+                profile = _find_profile(ctx, account.username)
+            try:
+                return int(profile.mediacount)
+            except (KeyError, TypeError, ValueError):
+                return None
+
     def _wait_turn(self, query_type, stop):
         """Wait out Instagram's request limit before taking the client, so a long sync
         doesn't hold up loading and downloads while it waits. Stop ends the wait."""
@@ -820,6 +834,79 @@ def forget_following(path):
         os.remove(path)
     except FileNotFoundError:
         pass
+
+
+# ---------- new posts ----------
+
+CHECKED_LATELY = 3600       # s; checking everyone skips accounts checked more recently
+
+
+class PostCounts:
+    """How many posts the followed accounts had when last opened here, and when last checked.
+    The difference is what's new."""
+
+    def __init__(self, entries=None):
+        self.entries = entries or {}    # account number -> [posts when opened, posts now, when]
+
+    @staticmethod
+    def _key(account):
+        return account.id or f"@{account.username}"
+
+    def _entry(self, account):
+        """Also finds what was noted before the account's number was known."""
+        old = self.entries.pop(f"@{account.username}", None) if account.id else None
+        if old:
+            self.entries.setdefault(account.id, old)
+        return self.entries.get(self._key(account))
+
+    def new(self, account):
+        entry = self._entry(account)
+        return max(0, entry[1] - entry[0]) if entry else 0
+
+    def checked(self, account, count, when):
+        """Note how many posts there are now. True if it's the first time, when nothing can be
+        called new yet."""
+        entry = self._entry(account)
+        if entry is None:
+            self.entries[self._key(account)] = [count, count, when]
+            return True
+        entry[2] = when
+        if count or not entry[1]:       # a sudden 0 is far more likely a glitch than the truth
+            entry[0], entry[1] = min(entry[0], count), count    # fewer: some were deleted
+        return False
+
+    def opened(self, account, count, when):
+        """Its posts were looked at. count: how many there are, or None if that's not known."""
+        entry = self._entry(account)
+        if entry is None:
+            if count is not None:
+                self.checked(account, count, when)
+            return
+        entry[0] = entry[1] = max(entry[1], count or 0)
+
+    def due(self, accounts, now):
+        """Those not checked lately, the longest ago first."""
+        def when(account):
+            entry = self._entry(account)
+            return entry[2] if entry else 0
+        return sorted((a for a in accounts if not 0 <= now - when(a) < CHECKED_LATELY), key=when)
+
+    @classmethod
+    def load(cls, path):
+        """Starts over if the file is missing or damaged: the next check fills it again."""
+        try:
+            with open(path, encoding="utf-8") as f:
+                return cls({str(k): [int(seen), int(now), float(when)]
+                            for k, (seen, now, when) in json.load(f).items()})
+        except (OSError, ValueError, TypeError, AttributeError):
+            return cls()
+
+    def save(self, path):
+        _write_private(path, self.entries)
+
+
+def posts_file(folder, username):
+    return os.path.join(folder, f"posts-{username}.json")
 
 
 # ---------- folders for the accounts you follow ----------
