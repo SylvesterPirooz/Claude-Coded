@@ -35,6 +35,7 @@ IMAGE_EXTS = ("jpg", "jpeg", "webp", "png", "gif", "heic", "avif")
 VIDEO_EXTS = ("mp4", "mov", "webm", "m4v")
 FOLLOWING_PAGE = 12         # accounts asked for at a time, as many as Instagram's website does
 DOWNLOAD_TRIES = 3
+CAPTION_MAX = 100           # letters of a caption used as a folder name
 USERNAME_RE = re.compile(r"[A-Za-z0-9._]{1,30}")
 SESSION_PREFIX = "session-"
 
@@ -102,8 +103,27 @@ class Media:
     @property
     def stem(self):
         """File name without extension, the same as Instaloader uses."""
-        name = datetime.fromtimestamp(self.taken, timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_UTC")
-        return f"{name}_{self.index}" if self.in_album else name
+        return f"{self.date_name}_{self.index}" if self.in_album else self.date_name
+
+    @property
+    def date_name(self):
+        return datetime.fromtimestamp(self.taken, timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_UTC")
+
+    @property
+    def folder_name(self):
+        """What a post with several slides calls its folder: its caption, or the date without one.
+
+        Also works on drives and phones that don't take every character Linux does."""
+        text = self.caption.encode("utf-8", "ignore").decode()     # drops halves of characters
+        text = " ".join(text.split())
+        text = "".join("-" if c in "/\\:" else "" if c in '*?"<>|' or ord(c) < 32 or ord(c) == 127
+                       else c for c in text)
+        text = " ".join(text.split())
+        if len(text) > CAPTION_MAX:
+            cut = text[:CAPTION_MAX + 1]
+            text = cut.rsplit(" ", 1)[0] if " " in cut[CAPTION_MAX // 2:] else cut[:-1]
+        text = text.encode()[:180].decode("utf-8", "ignore")       # disks count bytes, up to 255
+        return text.strip(" .") or self.date_name
 
 
 def _pick_images(item):
@@ -950,6 +970,10 @@ def load_folders(path):
 _OWNER = "user.instagram_post"       # file attribute noting which post a file came from
 
 
+# a slide's file name: the date, its number, and sometimes the post it's from
+SLIDE_RE = re.compile(r"(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_UTC)_\d+(_[\w-]+)?")
+
+
 class SavedFiles(dict):
     """{(name without extension, is_video): post or ""}, plus .paths: the same keys -> file."""
 
@@ -959,7 +983,8 @@ class SavedFiles(dict):
 
 
 def saved_files(folder):
-    """What's in the folder already. Extensions count in any case: .JPG, .jpeg, .MOV, ...
+    """What's in the folder already, and which slides are in the folders inside it, whatever
+    those are called. Extensions count in any case: .JPG, .jpeg, .MOV, ...
 
     The post is only known for files this program saved, not for Instaloader's own."""
     found = SavedFiles()
@@ -967,8 +992,14 @@ def saved_files(folder):
         names = sorted(os.listdir(folder))
     except OSError:
         return found
+    for sub in list(names):
+        try:
+            names += [os.path.join(sub, n) for n in sorted(os.listdir(os.path.join(folder, sub)))
+                      if SLIDE_RE.fullmatch(n.rpartition(".")[0])]
+        except OSError:
+            pass                                # a file, or a folder that can't be read
     for name in names:
-        stem, _, ext = name.rpartition(".")
+        stem, _, ext = os.path.basename(name).rpartition(".")
         ext = ext.lower()
         if stem and (ext in IMAGE_EXTS or ext in VIDEO_EXTS):
             path = os.path.join(folder, name)
